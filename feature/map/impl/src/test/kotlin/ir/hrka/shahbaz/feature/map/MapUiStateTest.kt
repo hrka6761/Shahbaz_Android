@@ -86,37 +86,6 @@ class MapUiStateTest {
         }
     }
 
-    /** Verifies level, uphill, and downhill destination-ground elevations are accepted. */
-    @Test
-    fun `destination ground altitude accepts signed decimal meters`() {
-        assertEquals(0.0, parseDestinationGroundAltitudeMeters("0")!!, 0.0)
-        assertEquals(-12.5, parseDestinationGroundAltitudeMeters("-12.5")!!, 0.0)
-        assertEquals(12.5, parseDestinationGroundAltitudeMeters("+12,5")!!, 0.0)
-        assertEquals(-0.5, parseDestinationGroundAltitudeMeters("  -,5 ")!!, 0.0)
-    }
-
-    /** Verifies empty, non-finite, exponent, and malformed ground elevations are rejected. */
-    @Test
-    fun `destination ground altitude rejects invalid input`() {
-        listOf(
-            "",
-            "   ",
-            "NaN",
-            "Infinity",
-            "1e3",
-            "+",
-            "-",
-            ".",
-            "1.2.3",
-            "1,2,3",
-        ).forEach { input ->
-            assertNull(
-                "Expected '$input' to be rejected",
-                parseDestinationGroundAltitudeMeters(input),
-            )
-        }
-    }
-
     /** Verifies the altitude step cannot be opened until a destination exists. */
     @Test
     fun `altitude step requires a destination`() {
@@ -125,7 +94,7 @@ class MapUiStateTest {
         assertSame(state, state.advanceToCruiseAltitude())
     }
 
-    /** Verifies advancing and returning preserve the route and both altitude drafts. */
+    /** Verifies advancing and returning preserve the route and cruise-altitude draft. */
     @Test
     fun `previous preserves destination and altitude draft`() {
         val destination = PlacePoint(
@@ -135,14 +104,12 @@ class MapUiStateTest {
         val altitudeState = MapUiState(destination = destination)
             .advanceToCruiseAltitude()
             .updateCruiseAltitude("42.5")
-            .updateDestinationGroundAltitude("-8")
         val destinationState = altitudeState.returnToDestinationSelection()
 
         assertEquals(FlightSetupStep.CRUISE_ALTITUDE, altitudeState.flightSetupStep)
         assertEquals(FlightSetupStep.DESTINATION, destinationState.flightSetupStep)
         assertEquals(destination, destinationState.destination)
         assertEquals("42.5", destinationState.cruiseAltitudeInput)
-        assertEquals("-8", destinationState.destinationGroundAltitudeInput)
     }
 
     /** Verifies only a valid altitude on the altitude step can be confirmed. */
@@ -164,11 +131,7 @@ class MapUiStateTest {
         val invalidAltitudeStep = destinationStep
             .advanceToCruiseAltitude()
             .updateCruiseAltitude("0")
-        val missingGroundAltitudeStep = invalidAltitudeStep.updateCruiseAltitude("50")
-        val invalidGroundAltitudeStep = missingGroundAltitudeStep
-            .updateDestinationGroundAltitude("50")
-        val validAltitudeStep = invalidGroundAltitudeStep
-            .updateDestinationGroundAltitude("12")
+        val validAltitudeStep = invalidAltitudeStep.updateCruiseAltitude("50")
         val missingOriginStep = MapUiState(destination = destination)
             .advanceToCruiseAltitude()
             .updateCruiseAltitude("50")
@@ -185,19 +148,9 @@ class MapUiStateTest {
             FlightPlanConfirmationBlocker.LIVE_ORIGIN_UNAVAILABLE,
             missingOriginStep.flightPlanConfirmationBlocker,
         )
-        assertEquals(
-            FlightPlanConfirmationBlocker.INVALID_DESTINATION_GROUND_ALTITUDE,
-            missingGroundAltitudeStep.flightPlanConfirmationBlocker,
-        )
-        assertEquals(
-            FlightPlanConfirmationBlocker.INVALID_DESTINATION_GROUND_ALTITUDE,
-            invalidGroundAltitudeStep.flightPlanConfirmationBlocker,
-        )
         assertFalse(destinationStep.confirmCruiseAltitude().isCruiseAltitudeConfirmed)
         assertFalse(invalidAltitudeStep.confirmCruiseAltitude().isCruiseAltitudeConfirmed)
         assertFalse(missingOriginStep.confirmCruiseAltitude().isCruiseAltitudeConfirmed)
-        assertFalse(missingGroundAltitudeStep.confirmCruiseAltitude().isCruiseAltitudeConfirmed)
-        assertFalse(invalidGroundAltitudeStep.confirmCruiseAltitude().isCruiseAltitudeConfirmed)
         assertTrue(validAltitudeStep.confirmCruiseAltitude().isCruiseAltitudeConfirmed)
     }
 
@@ -212,7 +165,6 @@ class MapUiStateTest {
             destination = destination,
         ).advanceToCruiseAltitude()
             .updateCruiseAltitude("50")
-            .updateDestinationGroundAltitude("0")
 
         assertTrue(readyState.canConfirmCruiseAltitude)
         assertNull(readyState.flightPlanConfirmationBlocker)
@@ -267,18 +219,11 @@ class MapUiStateTest {
         )
             .advanceToCruiseAltitude()
             .updateCruiseAltitude("50")
-            .updateDestinationGroundAltitude("0")
             .confirmCruiseAltitude()
         val editedState = confirmedState.updateCruiseAltitude("1".repeat(40))
-        val editedGroundState = confirmedState.updateDestinationGroundAltitude("-".repeat(40))
 
         assertFalse(editedState.isCruiseAltitudeConfirmed)
         assertEquals(MAX_CRUISE_ALTITUDE_INPUT_LENGTH, editedState.cruiseAltitudeInput.length)
-        assertFalse(editedGroundState.isCruiseAltitudeConfirmed)
-        assertEquals(
-            MAX_DESTINATION_GROUND_ALTITUDE_INPUT_LENGTH,
-            editedGroundState.destinationGroundAltitudeInput.length,
-        )
     }
 
     /** Verifies confirmation snapshots the route while the live phone origin remains independent. */
@@ -299,7 +244,6 @@ class MapUiStateTest {
         )
             .advanceToCruiseAltitude()
             .updateCruiseAltitude("42.5")
-            .updateDestinationGroundAltitude("-3.25")
             .confirmCruiseAltitude()
         val movedOrigin = PlacePoint(
             coordinate = GeoCoordinate(35.61, 51.31),
@@ -311,13 +255,12 @@ class MapUiStateTest {
         assertEquals(takeoffOrigin.coordinate, plan.origin)
         assertEquals(destination.coordinate, plan.destination)
         assertEquals(42.5, plan.targetAltitudeAboveOriginMeters, 0.0)
-        assertEquals(-3.25, plan.destinationGroundAltitudeAboveOriginMeters, 0.0)
         assertEquals(movedOrigin, movedState.origin)
     }
 
     /** Verifies Back from dashboard restores the same completed altitude-selection draft. */
     @Test
-    fun `dashboard return preserves location altitude and altitude selection step`() {
+    fun `dashboard return preserves route altitude and altitude selection step`() {
         val origin = PlacePoint(GeoCoordinate(35.6, 51.3), "Origin")
         val destination = PlacePoint(GeoCoordinate(35.7, 51.4), "Destination")
         val confirmedState = MapUiState(
@@ -327,7 +270,6 @@ class MapUiStateTest {
         )
             .advanceToCruiseAltitude()
             .updateCruiseAltitude("50")
-            .updateDestinationGroundAltitude("5")
             .confirmCruiseAltitude()
 
         val changedRoute = confirmedState.selectDestination(
@@ -341,43 +283,32 @@ class MapUiStateTest {
         assertEquals(origin, returnedFromDashboard.origin)
         assertEquals(destination, returnedFromDashboard.destination)
         assertEquals("50", returnedFromDashboard.cruiseAltitudeInput)
-        assertEquals("5", returnedFromDashboard.destinationGroundAltitudeInput)
         assertEquals(50.0, returnedFromDashboard.cruiseAltitudeMeters!!, 0.0)
-        assertEquals(
-            5.0,
-            returnedFromDashboard.destinationGroundAltitudeAboveOriginMeters!!,
-            0.0,
-        )
         assertTrue(returnedFromDashboard.canConfirmCruiseAltitude)
     }
 
-    /** Verifies a destination change clears only its elevation while a full clear resets both. */
+    /** Verifies a destination change keeps reusable cruise altitude while full clear resets it. */
     @Test
-    fun `destination changes reset destination bound elevation safely`() {
+    fun `destination changes preserve reusable altitude and full clear resets it`() {
         val originalDestination = PlacePoint(GeoCoordinate(35.7, 51.4), "Original")
         val replacementDestination = PlacePoint(GeoCoordinate(35.8, 51.5), "Replacement")
         val draftState = MapUiState(destination = originalDestination)
             .advanceToCruiseAltitude()
             .updateCruiseAltitude("50")
-            .updateDestinationGroundAltitude("12")
         val replacementState = draftState
             .returnToDestinationSelection()
             .selectDestination(replacementDestination)
         val renamedSameDestination = draftState.selectDestination(
             originalDestination.copy(name = "Resolved original", hasResolvedName = true)
         )
-        val clearedState = replacementState
-            .updateDestinationGroundAltitude("6")
-            .clearSelectedDestination()
+        val clearedState = replacementState.clearSelectedDestination()
 
         assertEquals("50", replacementState.cruiseAltitudeInput)
-        assertEquals("", replacementState.destinationGroundAltitudeInput)
-        assertEquals("12", renamedSameDestination.destinationGroundAltitudeInput)
+        assertEquals("50", renamedSameDestination.cruiseAltitudeInput)
         assertNull(replacementState.confirmedFlightPlan)
         assertNull(clearedState.destination)
         assertEquals(FlightSetupStep.DESTINATION, clearedState.flightSetupStep)
         assertEquals("", clearedState.cruiseAltitudeInput)
-        assertEquals("", clearedState.destinationGroundAltitudeInput)
     }
 
     /** Verifies malformed speed samples cannot masquerade as available dashboard data. */

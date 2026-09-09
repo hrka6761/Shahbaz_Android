@@ -3,6 +3,27 @@
 `:core:flight_black_box` is an independent diagnostics module. Shahbaz modules may depend on it, but it
 does not depend on app, feature, USB, navigation, Settings, or business-logic modules.
 
+Read the [project overview](../../README.md) for its process-wide role and the Settings -> Reports
+-> Report Details user flow.
+
+## Source structure
+
+| Path | Main declarations | Role |
+| --- | --- | --- |
+| `src/main/kotlin/com/shahbaz/flightblackbox/FlightBlackBox.kt` | `FlightBlackBox`, `FlightBlackBoxReports` | Process facade for initialization/recording/health and the guarded report query, read, search, cleanup, and deletion API. |
+| `FlightBlackBoxModels.kt` | `FbbConfig`, `FbbEvent`, `FbbHealth`, report descriptors/details/chunks/matches and enums | Immutable public configuration, event, health, and report models with invariants. |
+| `FlightBlackBoxConfiguration.kt` | `FlightBlackBoxConfiguration` | Reads, saves, updates, and resets persistent recorder configuration while enforcing required diagnostics mode. |
+| `internal/FbbEngine.kt` | `FbbEngine` | Session lifecycle, event sequencing, bounded queue, writer thread, flush acknowledgements, crash handler, and health counters. |
+| `internal/FbbStorage.kt` | `FbbStorage` | App-private paths, metadata sidecars, active-session inspection, recovery, and safe report-file resolution. |
+| `internal/FbbFormatter.kt` | `FbbFormatter` | Stable UTF-8 header, timeline, detail-block, metadata, and footer formatting. |
+| `internal/FbbRedactor.kt` / `Hashing.kt` | `FbbRedactor` and hashing helpers | Sensitive-key redaction, truncation, and binary summaries/digests. |
+| `internal/FbbReportFileWriter.kt` / `FbbClock.kt` | File writer and clock abstractions | Append/flush/force mechanics and monotonic/wall-clock separation. |
+| `src/test/kotlin/com/shahbaz/flightblackbox/FbbEngineTest.kt` | End-to-end module tests | Session, ordering, durability, recovery, redaction, report operations, and failure-boundary coverage. |
+
+The public package is `com.shahbaz.flightblackbox`; `internal` declarations are not consumer API.
+The library has no Shahbaz project dependency. App and feature modules consume it through
+`implementation`, so its types should not accidentally become their public navigation contracts.
+
 ## Architecture
 
 The process initializes `FlightBlackBox` with an app-private `filesDir`. Initialization immediately
@@ -114,17 +135,46 @@ Recommended AI reading workflow:
 
 ## Public API
 
-Use:
+Recorder entry points are:
 
 ```kotlin
 FlightBlackBox.initialize(context)
 FlightBlackBox.record(FbbEventType.USER, "MainScreen.ConnectButton clicked")
 FlightBlackBox.recordThrowable(description = "decodeDeviceInfo failed", error = error)
-FlightBlackBox.reports(context).getReportDescriptors()
+FlightBlackBox.flush()
+val health = FlightBlackBox.health()
 ```
 
-Reports or another UI-owning module can list descriptors, access a report file, and delete only
-non-active reports through `FlightBlackBoxReports`. Report-management UI remains outside this module.
+`processStartEvent()` supplies a causal anchor for startup events, and `traceCall(...)` surrounds a
+synchronous operation with CALL/RETURN or EXCEPTION records. `record(...)` returns a nullable
+`FbbEventRef` because calls before initialization remain safe rather than creating a second implicit
+engine.
+
+Configuration is explicit and persistent:
+
+```kotlin
+val configuration = FlightBlackBox.configuration(context)
+val current = configuration.read()
+configuration.save(current.copy(/* supported policy change */))
+configuration.update { copy(/* supported policy change */) }
+configuration.reset()
+```
+
+Shahbaz forces the required deep/strict diagnostics policy even when stored configuration is read.
+Callers must not use configuration as a way to weaken safety-relevant recording guarantees.
+
+`FlightBlackBox.reports(context)` returns `FlightBlackBoxReports`, whose operations include:
+
+- `getReportDescriptors()`, `getAllReportDetails()`, and `getReportDetails(sessionId)`;
+- `storageStats()` and safe `getReportFile(sessionId)` resolution;
+- bounded `readReportChunk(sessionId, offsetBytes, maxBytes)`;
+- bounded `searchReport(sessionId, query, maxMatches)`;
+- `deleteReport`, `deleteReports`, and `deleteAllReports`;
+- age-based `deleteReportsOlderThan`; and
+- size-policy `cleanupToMaxStorageBytes`.
+
+Deletion and cleanup never remove the active report. Report-management UI remains outside this
+module, and file sharing is scoped by `:feature:report_details:impl` rather than exposed here.
 
 ## Instrumentation
 
@@ -150,3 +200,15 @@ TIMELINE
 [+00:00.041] E000002 CALL | ShahbazApplication.onCreate() | cause=E000001 | thread=main #END
 [+00:00.126] E000003 DECISION | locationEnabled=false -> SHOW_ENABLE_LOCATION_DIALOG | cause=E000002 | thread=main #END
 ```
+
+## Verification
+
+```powershell
+.\gradlew.bat :core:flight_black_box:testDebugUnitTest `
+  :core:flight_black_box:lintDebug :core:flight_black_box:assembleDebug --no-daemon
+```
+
+Local tests validate storage/format/recovery/ordering/privacy contracts with temporary files. They
+cannot prove persistence across a real Android process kill, device power loss, exhausted storage,
+or OEM filesystem behavior; exercise those cases on target devices and inspect the recovered
+report through the diagnostics features.

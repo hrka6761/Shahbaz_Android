@@ -1,6 +1,6 @@
 # Temporary Shahbaz Flight-Stack Checklist
 
-Last updated: 2026-09-03 (Asia/Tehran)
+Last updated: 2026-09-06 (Asia/Tehran)
 
 This is the resumable source of truth for the current multi-repository task. Read it before doing
 more work so completed analysis, implementation, and verification are not repeated. Keep this file
@@ -12,12 +12,13 @@ Status legend: `[x]` completed with software evidence, `[~]` active, `[ ]` remai
 
 ## Repository baselines and preservation
 
-- `[x]` Android repository: `D:\Projects\Personal\Shahbaz`, branch `master`, baseline
-  `45ad8fc7ff24e684adf3df0887bbc97cc47663d5`. The working tree intentionally contains this task's
-  uncommitted implementation plus pre-existing mission work; do not reset it. `.vscode/` is
-  unrelated user content and must be preserved.
+- `[x]` Android repository: `D:\Projects\Personal\Shahbaz`, branch `master`, current committed
+  baseline `56dca1275a04f7f72e4282accf2c12947887cb78`. The working tree intentionally contains the
+  active destination-ground-input removal and range-only terminal-landing revision; do not reset
+  it. `.vscode/` and unrelated user content must be preserved.
 - `[x]` Interface-board repository: `D:\Projects\Personal\Shahbaz_Interface_Board`, branch
-  `master`, baseline `654e6722427cc45e102290a6816513dda994b0d6`.
+  `master`, current commit `c969f219426af23fbf658a00f5e050bbfab9d5cb`; only reproducible build
+  caches are untracked.
 - `[x]` PX4 reference: `D:\Projects\Personal\PX4-Autopilot`, clean `main` at
   `8f43cf7268b88ad23abcc63c0fbbfa43eb42b9e3`; treat it as read-only.
 - `[x]` Preserve all unrelated changes. Use `apply_patch` for source/document edits.
@@ -40,10 +41,11 @@ Status legend: `[x]` completed with software evidence, `[~]` active, `[ ]` remai
 
 ## Operator information and mission behavior
 
-- `[x]` Setup captures a fresh origin, destination coordinate, positive cruise altitude above the
-  takeoff surface, and signed destination-ground elevation relative to takeoff.
-- `[x]` Changing the destination retains the cruise-altitude draft but clears the destination
-  ground-elevation value so it must be reconfirmed.
+- `[~]` Setup is being revised to capture only a fresh origin, destination coordinate, and positive
+  cruise altitude above the takeoff surface. Destination-ground height is not user input; compile
+  and focused/full tests for the current uncommitted revision remain to be recorded below.
+- `[x]` Changing or clearing the destination preserves/resets only the reusable cruise-altitude
+  draft according to the map workflow; there is no destination-ground-elevation field to clear.
 - `[x]` The requested "starting altitude" is defined as cruise altitude above takeoff, not an MSL
   altitude. Origin altitude on the ground is derived from the live reference.
 - `[x]` Permanent vehicle/safety facts should come from validated providers/configuration rather
@@ -78,7 +80,10 @@ Status legend: `[x]` completed with software evidence, `[~]` active, `[ ]` remai
 ## Four VL53L0X / GY-530 sensors
 
 - `[x]` Primary references are recorded in permanent docs: ST datasheet, UM2039 API manual,
-  AN4846 multi-device note, and pinned PX4 VL53L0X/rangefinder source.
+  AN4846 multi-device note, ST cover-window guidance, and pinned PX4 VL53L0X/rangefinder source.
+- `[x]` The 2 m figure is documented as a favorable-condition maximum, not guaranteed acquisition.
+  ST's datasheet gives substantially shorter representative outdoor/dark-target ranges; final
+  design must preserve enough approach-rate margin for the first valid reading below 2 m.
 - `[x]` Roles are stable end to end: instance 0 Ground/down, 1 Up, 2 Front-left, 3 Front-right.
 - `[x]` All sensors share ESP32-S3 SDA GPIO8/SCL GPIO9 at the configured bus rate.
 - `[x]` The board implementation provides four independent active-low XSHUT controls, sequential
@@ -97,9 +102,19 @@ Status legend: `[x]` completed with software evidence, `[~]` active, `[ ]` remai
   initialization, measurement, timeout, retry, rejoin, per-device isolation, and shared-bus
   recovery/readdress behavior.
 - `[x]` Range status/limits are validated before publication; invalid distance is never converted
-  to ground contact. Published fields are distance mm, raw range status, and conservative quality.
-- `[x]` Shared scheduling is fair across SHT30, MS5611, and four rangefinder roles without blocking
-  sleeps/spins in steady state.
+  to ground contact. Published fields are distance mm, raw range status, and a synthetic binary
+  eligibility value currently carried in the quality field.
+- `[x]` Shared scheduling is cooperative/fair across SHT30, MS5611, and four rangefinder roles
+  without blocking sleeps/spins in steady state.
+- `[ ]` Make the board's Ground channel suitable for terminal control: replace or restructure the
+  serialized four-sensor single-shot schedule so Ground has a measured bounded priority/cadence;
+  make `SetSensorRate` truly per-instance and immediately reschedule its pending deadline; ensure an
+  offline auxiliary retry cannot delay Ground; timestamp optical acquisition rather than later
+  publication; and do not report lifecycle `LIVE` before first valid evidence.
+- `[ ]` Rename/document board raw status constants so `RESULT_RANGE_STATUS` bits 6:3 are never
+  confused with ST API-normalized `RangeStatus`. Preserve the intentional raw-code `0/11` policy
+  only with pinned-PX4 evidence. Rename the synthetic `100/0` quality meaning or implement a real,
+  calibrated optical-quality metric before treating it as a percentage.
 - `[x]` Sensor ID 3 and instances 0 through 3 extend Protocol v2 compatibly; field IDs 5/6/7 carry
   the three unsigned 32-bit range values.
 - `[x]` Extended DeviceStatus is exactly 10 bytes and appends Ground/Up/Front-left/Front-right
@@ -123,13 +138,23 @@ Status legend: `[x]` completed with software evidence, `[~]` active, `[ ]` remai
   presentation tests. An explicit non-live lifecycle is authoritative over a late valid sample.
 - `[x]` Only Ground telemetry is adapted into the autopilot. Up/front values are telemetry for
   future work and are not represented as obstacle avoidance.
-- `[x]` The landing aid engages at/below 2 m only after consecutive fresh, good-quality samples;
-  checks timestamp identity, age, tilt projection, continuity/jumps, vertical-rate plausibility,
-  hysteresis, and barometer disagreement.
-- `[x]` Loss or disagreement during final descent commands a bounded hold rather than blind
-  barometric descent. A recovered sensor rebases the descent target to avoid a catch-up drop.
-- `[x]` Range alone never causes disarm: touchdown also requires fresh independent `ON_GROUND`,
-  prior airborne evidence, bounded position/altitude/speed, and sustained confirmation.
+- `[~]` The current Android revision also adapts the downward observation into the flight
+  controller and passes board Ground lifecycle separately into autopilot preflight. Compilation and
+  focused/full regression results are not yet recorded; do not mark this complete merely from
+  source inspection.
+- `[~]` The revised landing policy uses local/pressure altitude only for the approach above the
+  sensor zone. The first qualifying fresh vertically projected range `<= 2 m` enters acquisition
+  and arrests the target at measured clearance; three distinct advancing accepted samples then
+  open final descent. Equality with exactly 2.000 m is not required.
+- `[~]` Handover is latched through touchdown. Final vertical target, measured height, and vertical
+  velocity use only downward range through `GroundRelativePositionControlTarget`; there is no
+  barometer-disagreement gate or conversion back to local pressure altitude. Missing, stale,
+  regressing, discontinuous, excessive-tilt, or non-operational range holds target descent and
+  reports a landing issue instead of continuing a blind pressure-based landing.
+- `[~]` Final range target defaults to 0.15 m sensor-face-to-surface clearance and must be calibrated
+  to the actual loaded landing-gear geometry. Range alone never causes disarm: touchdown also
+  requires fresh independent `ON_GROUND`, prior airborne evidence, bounded horizontal
+  position/speed, range-derived safe vertical speed, and sustained confirmation.
 
 ## Atomic actuator-generation path
 
@@ -165,8 +190,9 @@ Completed during this task:
   `:core:hardware_connection:testDebugUnitTest :feature:dashboard:impl:testDebugUnitTest
   :feature:dashboard:impl:lintDebug verifyFlightModuleIndependence` — BUILD SUCCESSFUL, 245 tasks,
   2m55s.
-- `[x]` Focused ground-range landing tests, including duplicate timestamp/cache and recovery
-  rebase cases — passed.
+- `[x]` Focused ground-range tests for the previous barometer-coupled implementation passed; that
+  evidence is historical and is superseded by the active range-only revision. It must not be used
+  as verification of the new contract.
 - `[x]` Board post-atomic/lifecycle strict clean host build compiled 72/72 steps and CTest passed
   17/17, including VL53 array, dispatcher, fake-LEDC motor-frame, and device-link tests.
 - `[x]` Board firmware contract validator and Windows protocol/HIL self-test passed after the
@@ -189,10 +215,11 @@ Completed during this task:
   revalidated while the controller is DISARMED/ARMING and on the exact board-confirmed ARMED input;
   any regression or unexpected DISARMING state fails and commands disarm. Focused autopilot suite
   passes 42 tests.
-- `[x]` Delayed board samples retain separate USB-receipt and device-observation timestamps;
-  telemetry staleness and controller/autopilot freshness use mapped observation time. Malformed or
-  replayed frames cannot reset first-sample deadlines, and a valid late frame cannot override an
-  explicit non-LIVE DeviceStatus lifecycle.
+- `[x]` Protocol/Android retain the board-provided sensor timestamp separately from USB receipt;
+  telemetry staleness and controller/autopilot freshness use the mapped board timestamp. Malformed
+  or replayed frames cannot reset first-sample deadlines, and a valid late frame cannot override an
+  explicit non-LIVE DeviceStatus lifecycle. `[ ]` remains above because the board's VL53L0X
+  timestamp is currently publication-time rather than exact optical-acquisition time.
 - `[x]` An abnormal mission-runtime loop exit now clears prepared/running state, publishes terminal
   failure, and cannot silently restart without explicit teardown/recomposition.
 - `[x]` Final clean board host build compiled 72/72 steps and CTest passed 17/17 after the VL53 and
@@ -217,6 +244,16 @@ Completed during this task:
 - `[x]` Task-created `build-host-vl53/` and `build-vl53-idf/` remain untracked as rebuild caches to
   make a later source-change verification cheaper. They are reproducible artifacts, not source,
   and may be removed only by their exact verified paths when no longer useful.
+- `[~]` Current range-only revision verification: compile the changed model, contracts, controller,
+  autopilot, map, dashboard, and app modules; then record the exact command and result here.
+- `[ ]` Add/pass focused tests for removal of destination-ground input; exact `<= 2 m` boundary;
+  first-sample arrest and three-distinct-sample acquisition; pressure changes/staleness having no
+  effect after handover; range-only target/velocity tracking; calibrated 0.15 m floor; every range
+  rejection and post-handover loss hold; recovery without catch-up descent; and touchdown without
+  pressure altitude/pressure-derived vertical speed.
+- `[ ]` After focused tests pass, rerun the complete Android unit/lint/assemble/module-independence
+  gate and update the XML test count. The 2026-09-03 full-gate evidence above predates this source
+  revision and does not close it.
 
 Additional verification not yet implemented and not to be hidden:
 

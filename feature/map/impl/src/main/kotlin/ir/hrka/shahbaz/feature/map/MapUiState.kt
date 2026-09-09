@@ -179,7 +179,7 @@ enum class FlightSetupStep {
     /** The user selects and reviews the destination and direct route. */
     DESTINATION,
 
-    /** The user enters cruise height and destination landing-surface elevation. */
+    /** The user enters the cruise height above takeoff. */
     CRUISE_ALTITUDE,
 }
 
@@ -209,20 +209,13 @@ enum class FlightPlanConfirmationBlocker {
     LIVE_ORIGIN_UNAVAILABLE,
     DESTINATION_UNAVAILABLE,
     INVALID_ALTITUDE,
-    INVALID_DESTINATION_GROUND_ALTITUDE,
 }
 
 /** Maximum number of characters retained for cruise-altitude input. */
 internal const val MAX_CRUISE_ALTITUDE_INPUT_LENGTH = 16
 
-/** Maximum number of characters retained for destination-ground altitude input. */
-internal const val MAX_DESTINATION_GROUND_ALTITUDE_INPUT_LENGTH = 16
-
 /** Decimal syntax accepted for a positive cruise altitude without exponent notation. */
 private val CruiseAltitudePattern = Regex("(?:\\d+(?:[.,]\\d*)?|[.,]\\d+)")
-
-/** Decimal syntax accepted for signed destination-ground elevation without exponent notation. */
-private val DestinationGroundAltitudePattern = Regex("[+-]?(?:\\d+(?:[.,]\\d*)?|[.,]\\d+)")
 
 /**
  * Parses a cruise altitude expressed in meters.
@@ -245,27 +238,6 @@ internal fun parseCruiseAltitudeMeters(input: String): Double? {
 }
 
 /**
- * Parses destination ground elevation relative to the takeoff surface, in meters.
- *
- * Both decimal separators and an optional leading sign are accepted. Zero means the destination
- * and takeoff surfaces are level. Relationship to the selected cruise altitude is validated by
- * [MapUiState.flightPlanConfirmationBlocker], because this parser intentionally handles syntax and
- * finiteness only.
- *
- * @param input User-entered destination-ground elevation text.
- * @return A finite signed meter value, or `null` when [input] is invalid.
- */
-internal fun parseDestinationGroundAltitudeMeters(input: String): Double? {
-    val normalizedInput = input.trim()
-    if (!DestinationGroundAltitudePattern.matches(normalizedInput)) return null
-
-    return normalizedInput
-        .replace(',', '.')
-        .toDoubleOrNull()
-        ?.takeIf(Double::isFinite)
-}
-
-/**
  * Immutable presentation state consumed by the map screen.
  *
  * @property locationStatus Current location acquisition or permission state.
@@ -281,10 +253,9 @@ internal fun parseDestinationGroundAltitudeMeters(input: String): Double? {
  * @property phoneSpeedStatus Typed availability and latest value for provider-supplied GPS speed.
  * @property flightSetupStep Active destination or cruise-altitude stage of the guided panel.
  * @property cruiseAltitudeInput Raw positive cruise-altitude text relative to takeoff.
- * @property destinationGroundAltitudeInput Raw signed destination-ground elevation text relative
- * to takeoff; zero means both surfaces are level.
- * @property confirmedFlightPlan Immutable route and altitude-profile snapshot accepted by the
- * second Next action, or `null` while setup is unconfirmed.
+ * @property confirmedFlightPlan Immutable route and cruise-altitude snapshot accepted by the
+ * second Next action, or `null` while setup is unconfirmed. Ground distance is measured live by
+ * the downward rangefinder during landing and is not entered here.
  */
 data class MapUiState(
     /** Current location acquisition or permission state. */
@@ -309,18 +280,12 @@ data class MapUiState(
     val flightSetupStep: FlightSetupStep = FlightSetupStep.DESTINATION,
     /** Raw positive cruise-altitude input above takeoff, in meters. */
     val cruiseAltitudeInput: String = "",
-    /** Raw signed destination-ground elevation relative to takeoff, in meters. */
-    val destinationGroundAltitudeInput: String = "",
-    /** Fixed route and altitude-profile snapshot produced by successful confirmation. */
+    /** Fixed route and cruise-altitude snapshot produced by successful confirmation. */
     val confirmedFlightPlan: FlightPlan? = null,
 ) {
     /** Validated positive cruise altitude above takeoff, or `null` while input is invalid. */
     val cruiseAltitudeMeters: Double?
         get() = parseCruiseAltitudeMeters(cruiseAltitudeInput)
-
-    /** Parsed signed destination-ground elevation, or `null` while input is invalid. */
-    val destinationGroundAltitudeAboveOriginMeters: Double?
-        get() = parseDestinationGroundAltitudeMeters(destinationGroundAltitudeInput)
 
     /** Whether setup currently has a complete immutable flight-plan snapshot. */
     val isCruiseAltitudeConfirmed: Boolean
@@ -334,17 +299,12 @@ data class MapUiState(
     val flightPlanConfirmationBlocker: FlightPlanConfirmationBlocker?
         get() {
             val cruiseAltitude = cruiseAltitudeMeters
-            val destinationGroundAltitude = destinationGroundAltitudeAboveOriginMeters
             return when {
                 flightSetupStep != FlightSetupStep.CRUISE_ALTITUDE ->
                     FlightPlanConfirmationBlocker.NOT_ALTITUDE_STEP
                 !hasLiveOrigin -> FlightPlanConfirmationBlocker.LIVE_ORIGIN_UNAVAILABLE
                 destination == null -> FlightPlanConfirmationBlocker.DESTINATION_UNAVAILABLE
                 cruiseAltitude == null -> FlightPlanConfirmationBlocker.INVALID_ALTITUDE
-                destinationGroundAltitude == null ->
-                    FlightPlanConfirmationBlocker.INVALID_DESTINATION_GROUND_ALTITUDE
-                destinationGroundAltitude >= cruiseAltitude ->
-                    FlightPlanConfirmationBlocker.INVALID_DESTINATION_GROUND_ALTITUDE
                 else -> null
             }
         }
@@ -369,14 +329,8 @@ internal fun MapUiState.advanceToCruiseAltitude(): MapUiState =
  * @return State containing [point] with no confirmed flight plan.
  */
 internal fun MapUiState.selectDestination(point: PlacePoint): MapUiState {
-    val destinationChanged = destination?.coordinate != point.coordinate
     return copy(
         destination = point,
-        destinationGroundAltitudeInput = if (destinationChanged) {
-            ""
-        } else {
-            destinationGroundAltitudeInput
-        },
         confirmedFlightPlan = null,
     )
 }
@@ -390,7 +344,6 @@ internal fun MapUiState.clearSelectedDestination(): MapUiState = copy(
     destination = null,
     flightSetupStep = FlightSetupStep.DESTINATION,
     cruiseAltitudeInput = "",
-    destinationGroundAltitudeInput = "",
     confirmedFlightPlan = null,
 )
 
@@ -414,17 +367,6 @@ internal fun MapUiState.updateCruiseAltitude(input: String): MapUiState = copy(
 )
 
 /**
- * Replaces the destination-ground elevation draft and invalidates any earlier confirmation.
- *
- * @param input Latest signed landing-surface elevation relative to takeoff.
- * @return State containing at most [MAX_DESTINATION_GROUND_ALTITUDE_INPUT_LENGTH] characters.
- */
-internal fun MapUiState.updateDestinationGroundAltitude(input: String): MapUiState = copy(
-    destinationGroundAltitudeInput = input.take(MAX_DESTINATION_GROUND_ALTITUDE_INPUT_LENGTH),
-    confirmedFlightPlan = null,
-)
-
-/**
  * Confirms the altitude only from the altitude step with valid input, destination, and live origin.
  *
  * @return Confirmed state, or this state unchanged when confirmation is not currently valid.
@@ -434,15 +376,12 @@ internal fun MapUiState.confirmCruiseAltitude(): MapUiState {
     val fixedOrigin = requireNotNull(origin).coordinate
     val fixedDestination = requireNotNull(destination).coordinate
     val targetAltitude = requireNotNull(cruiseAltitudeMeters)
-    val destinationGroundAltitude =
-        requireNotNull(destinationGroundAltitudeAboveOriginMeters)
 
     return copy(
         confirmedFlightPlan = FlightPlan(
             origin = fixedOrigin,
             destination = fixedDestination,
             targetAltitudeAboveOriginMeters = targetAltitude,
-            destinationGroundAltitudeAboveOriginMeters = destinationGroundAltitude,
         )
     )
 }

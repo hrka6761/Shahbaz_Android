@@ -124,76 +124,60 @@ class MotionProfileTest {
     }
 
     @Test
-    fun `two-rate landing profile slows inside flare region and completes at ground`() {
-        val profile = TwoRateLandingDescentProfile(
+    fun `landing approach smoothly accelerates then continues at configured rate`() {
+        val profile = LandingApproachDescentProfile(
             initialAltitudeAboveOriginMeters = 10.0,
-            groundAltitudeAboveOriginMeters = 2.0,
-            flareHeightMeters = 2.0,
-            descentRateMetersPerSecond = 2.0,
-            finalDescentRateMetersPerSecond = 0.5,
+            maximumDescentRateMetersPerSecond = 2.0,
             maximumAccelerationMetersPerSecondSquared = 1.0,
         )
 
-        assertEquals(4.0, profile.flareAltitudeAboveOriginMeters, TOLERANCE)
-        assertEquals(9.5, profile.durationSeconds, TOLERANCE)
-        assertLandingSample(profile.sample(0.0), altitude = 10.0, velocity = 0.0)
-        assertLandingSample(profile.sample(1.0), altitude = 9.5, velocity = -1.0)
-        assertLandingSample(profile.sample(3.0), altitude = 6.0, velocity = -2.0)
-        assertLandingSample(profile.sample(5.0), altitude = 4.0, velocity = 0.0)
-        assertLandingSample(profile.sample(5.5), altitude = 3.875, velocity = -0.5)
-        assertLandingComplete(profile.sample(9.5), groundAltitude = 2.0)
-        assertLandingComplete(profile.sample(100.0), groundAltitude = 2.0)
+        assertLandingSample(profile.sample(0.0), altitude = 10.0, descentRate = 0.0)
+        assertLandingSample(profile.sample(1.0), altitude = 9.5, descentRate = 1.0)
+        assertLandingSample(profile.sample(2.0), altitude = 8.0, descentRate = 2.0)
+        assertLandingSample(profile.sample(3.0), altitude = 6.0, descentRate = 2.0)
+        assertLandingSample(profile.sample(5.0), altitude = 2.0, descentRate = 2.0)
+        // This approach deliberately has no invented destination-ground endpoint.
+        assertLandingSample(profile.sample(6.0), altitude = 0.0, descentRate = 2.0)
+        assertLandingSample(profile.sample(7.0), altitude = -2.0, descentRate = 2.0)
     }
 
     @Test
-    fun `landing profile handles descent wholly within flare region and zero distance`() {
-        val shortProfile = TwoRateLandingDescentProfile(
-            initialAltitudeAboveOriginMeters = 3.0,
-            groundAltitudeAboveOriginMeters = 2.0,
-            flareHeightMeters = 2.0,
-            descentRateMetersPerSecond = 2.0,
-            finalDescentRateMetersPerSecond = 0.5,
-            maximumAccelerationMetersPerSecondSquared = 1.0,
-        )
-        assertEquals(3.0, shortProfile.flareAltitudeAboveOriginMeters, TOLERANCE)
-        assertEquals(2.5, shortProfile.durationSeconds, TOLERANCE)
-        assertLandingSample(shortProfile.sample(1.0), altitude = 2.625, velocity = -0.5)
-
-        val zeroProfile = TwoRateLandingDescentProfile(
+    fun `landing approach is continuous where acceleration reaches maximum rate`() {
+        val profile = LandingApproachDescentProfile(
             initialAltitudeAboveOriginMeters = -5.0,
-            groundAltitudeAboveOriginMeters = -5.0,
-            flareHeightMeters = 2.0,
-            descentRateMetersPerSecond = 2.0,
-            finalDescentRateMetersPerSecond = 0.5,
-            maximumAccelerationMetersPerSecondSquared = 1.0,
+            maximumDescentRateMetersPerSecond = 0.8,
+            maximumAccelerationMetersPerSecondSquared = 0.5,
         )
-        assertEquals(0.0, zeroProfile.durationSeconds, 0.0)
-        assertLandingComplete(zeroProfile.sample(0.0), groundAltitude = -5.0)
+        val transitionSeconds = 1.6
+        val epsilon = 1e-7
+        val before = profile.sample(transitionSeconds - epsilon)
+        val at = profile.sample(transitionSeconds)
+        val after = profile.sample(transitionSeconds + epsilon)
+
+        assertEquals(at.altitudeAboveOriginMeters, before.altitudeAboveOriginMeters, 1e-6)
+        assertEquals(at.altitudeAboveOriginMeters, after.altitudeAboveOriginMeters, 1e-6)
+        assertEquals(at.descentRateMetersPerSecond, before.descentRateMetersPerSecond, 1e-6)
+        assertEquals(at.descentRateMetersPerSecond, after.descentRateMetersPerSecond, 1e-6)
     }
 
     @Test
-    fun `landing profile validates geometry rates and elapsed time`() {
-        assertThrows(IllegalArgumentException::class.java) {
-            TwoRateLandingDescentProfile(1.0, 2.0, 1.0, 1.0, 0.5, 1.0)
+    fun `landing approach validates construction and sample values`() {
+        listOf(Double.NaN, Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY).forEach {
+            invalidAltitude ->
+            assertThrows(IllegalArgumentException::class.java) {
+                LandingApproachDescentProfile(invalidAltitude, 1.0, 1.0)
+            }
         }
-        assertThrows(IllegalArgumentException::class.java) {
-            TwoRateLandingDescentProfile(Double.NaN, 0.0, 1.0, 1.0, 0.5, 1.0)
-        }
-        assertThrows(IllegalArgumentException::class.java) {
-            TwoRateLandingDescentProfile(2.0, 0.0, 0.0, 1.0, 0.5, 1.0)
-        }
-        assertThrows(IllegalArgumentException::class.java) {
-            TwoRateLandingDescentProfile(2.0, 0.0, 1.0, 0.0, 0.5, 1.0)
-        }
-        assertThrows(IllegalArgumentException::class.java) {
-            TwoRateLandingDescentProfile(2.0, 0.0, 1.0, 1.0, 1.1, 1.0)
-        }
-
-        assertThrows(IllegalArgumentException::class.java) {
-            TwoRateLandingDescentProfile(2.0, 0.0, 1.0, 1.0, 0.5, 0.0)
+        listOf(0.0, -1.0, Double.NaN, Double.POSITIVE_INFINITY).forEach { invalidRate ->
+            assertThrows(IllegalArgumentException::class.java) {
+                LandingApproachDescentProfile(2.0, invalidRate, 1.0)
+            }
+            assertThrows(IllegalArgumentException::class.java) {
+                LandingApproachDescentProfile(2.0, 1.0, invalidRate)
+            }
         }
 
-        val profile = TwoRateLandingDescentProfile(2.0, 0.0, 1.0, 1.0, 0.5, 1.0)
+        val profile = LandingApproachDescentProfile(2.0, 1.0, 1.0)
         listOf(-1.0, Double.NaN, Double.POSITIVE_INFINITY).forEach { invalidElapsed ->
             assertThrows(IllegalArgumentException::class.java) {
                 profile.sample(invalidElapsed)
@@ -218,19 +202,12 @@ class MotionProfileTest {
     }
 
     private fun assertLandingSample(
-        sample: LandingDescentSample,
+        sample: LandingApproachSample,
         altitude: Double,
-        velocity: Double,
+        descentRate: Double,
     ) {
         assertEquals(altitude, sample.altitudeAboveOriginMeters, TOLERANCE)
-        assertEquals(velocity, sample.verticalVelocityMetersPerSecond, TOLERANCE)
-        assertFalse(sample.complete)
-    }
-
-    private fun assertLandingComplete(sample: LandingDescentSample, groundAltitude: Double) {
-        assertEquals(groundAltitude, sample.altitudeAboveOriginMeters, TOLERANCE)
-        assertEquals(0.0, sample.verticalVelocityMetersPerSecond, 0.0)
-        assertTrue(sample.complete)
+        assertEquals(descentRate, sample.descentRateMetersPerSecond, TOLERANCE)
     }
 
     private companion object {

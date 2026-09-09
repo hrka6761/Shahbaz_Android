@@ -10,6 +10,7 @@ import ir.hrka.shahbaz.flightcontracts.FlightControllerArmingState
 import ir.hrka.shahbaz.flightcontracts.FlightControllerLifecycleRequest
 import ir.hrka.shahbaz.flightcontracts.FlightControllerSnapshot
 import ir.hrka.shahbaz.flightcontracts.GeoPoint
+import ir.hrka.shahbaz.flightcontracts.GroundRelativePositionControlTarget
 import ir.hrka.shahbaz.flightcontracts.PositionControlTarget
 import ir.hrka.shahbaz.flightcontracts.Vector3d
 import kotlin.math.PI
@@ -45,10 +46,9 @@ internal class PointToPointAutopilot(
     private var phaseTimeoutHandledForStartNanos: Long? = null
     private var returnClimbHorizontal = Vector3d.ZERO
     private var landingHorizontal = Vector3d.ZERO
-    private var landingGroundAltitudeMeters = 0.0
     private var landingInitialAltitudeMeters = 0.0
     private var phaseMotion: PhaseMotion? = null
-    private var landingProfile: TwoRateLandingDescentProfile? = null
+    private var landingProfile: LandingApproachDescentProfile? = null
     private val groundRangeLandingAid = GroundRangeLandingAid(config)
     private var groundRangeDecision = GroundRangeLandingDecision(
         LandingRangeAidState.INACTIVE,
@@ -201,7 +201,6 @@ internal class PointToPointAutopilot(
                 beginLanding(
                     input = input,
                     horizontal = destination,
-                    groundAltitudeMeters = flightPlan.destinationGroundAltitudeAboveOriginMeters,
                 )
             }
 
@@ -210,7 +209,7 @@ internal class PointToPointAutopilot(
             }
 
             AutopilotPhase.RETURNING -> if (targetReachedAndSettled(input)) {
-                beginLanding(input, Vector3d.ZERO, 0.0)
+                beginLanding(input, Vector3d.ZERO)
             }
 
             // Touchdown is evaluated before in-flight containment and timeout handling in [step].
@@ -239,7 +238,7 @@ internal class PointToPointAutopilot(
         val dynamicIssues = when (phase) {
             AutopilotPhase.STANDBY -> validateMission()
             AutopilotPhase.PREFLIGHT -> preflightIssues(input)
-            AutopilotPhase.LANDING -> landingRangeIssue()?.let(::listOf).orEmpty()
+            AutopilotPhase.LANDING -> landingRangeIssue(input)?.let(::listOf).orEmpty()
             else -> emptyList()
         }
         val command = if (setpoint != null) newCommand(now, setpoint) else null
@@ -287,7 +286,7 @@ internal class PointToPointAutopilot(
             -> yawTowardOrigin(input.flightController)
             else -> routeYaw
         }
-        val positionTarget = when (phase) {
+        val target = when (phase) {
             AutopilotPhase.PREFLIGHT,
             AutopilotPhase.ARMING,
             -> PositionControlTarget(
@@ -339,14 +338,14 @@ internal class PointToPointAutopilot(
             AutopilotPhase.EMERGENCY_STOPPED,
             -> null
         }
-        if (positionTarget == null) {
+        if (target == null) {
             activeTarget = null
             lastIssuedTargetFinal = false
         } else if (phase == AutopilotPhase.PREFLIGHT || phase == AutopilotPhase.ARMING) {
-            activeTarget = positionTarget.localPositionNedMeters
+            activeTarget = (target as PositionControlTarget).localPositionNedMeters
             lastIssuedTargetFinal = true
         }
-        return positionTarget
+        return target
     }
 
     /** Generates a rest-to-rest target while limiting how far it may lead actual position. */
@@ -415,11 +414,11 @@ internal class PointToPointAutopilot(
         )
     }
 
-    /** Samples the two-rate descent and prevents the altitude target outrunning the aircraft. */
+    /** Descends conservatively until a valid <=2 m range hands vertical control to the sensor. */
     private fun landingPositionTarget(
         input: AutopilotInput,
         yawNedRadians: Double?,
-    ): PositionControlTarget {
+    ): FlightControlSetpoint {
         val profile = requireNotNull(landingProfile)
         val elapsedSeconds = elapsedNanos(
             input.timestampNanos,
@@ -428,28 +427,28 @@ internal class PointToPointAutopilot(
         val scheduled = profile.sample(elapsedSeconds)
         val actualAltitude = input.flightController.estimate.altitudeAboveOriginMeters
         updateGroundRangeDecision(input)
-        if (groundRangeDecision.controlsFinalDescent) {
-            val targetAltitude = requireNotNull(
-                groundRangeDecision.controllerAltitudeTargetMeters,
-            )
-            val target = landingHorizontal.copy(z = -targetAltitude)
-            activeTarget = target
+        if (groundRangeDecision.controlsGroundRelativeHeight) {
+            activeTarget = null
             lastIssuedTargetFinal =
-                groundRangeDecision.targetVerticalDistanceMeters == 0.0
-            return PositionControlTarget(
-                localPositionNedMeters = target,
-                localVelocityFeedForwardNedMetersPerSecond = Vector3d(
-                    0.0,
-                    0.0,
-                    groundRangeDecision.descentFeedForwardMetersPerSecond,
+                groundRangeDecision.controlsFinalDescent &&
+                groundRangeDecision.targetVerticalDistanceMeters ==
+                config.touchdownGroundRangeMeters
+            return GroundRelativePositionControlTarget(
+                horizontalPositionNedMeters = landingHorizontal,
+                heightAboveGroundMeters = requireNotNull(
+                    groundRangeDecision.targetVerticalDistanceMeters,
                 ),
+                descentRateFeedForwardMetersPerSecond =
+                    groundRangeDecision.descentFeedForwardMetersPerSecond,
                 yawNedRadians = yawNedRadians,
             )
         }
         if (
-            groundRangeDecision.state == LandingRangeAidState.ACQUIRING ||
+            !input.groundRangeSensorOperational ||
             groundRangeDecision.state == LandingRangeAidState.HOLDING_FOR_VALID_RANGE
         ) {
+            // This is a fault-containment hover, not a continuation of landing. No pressure-based
+            // target is ever allowed to descend once ground proximity has been observed.
             val holdAltitude = actualAltitude ?: scheduled.altitudeAboveOriginMeters
             val target = landingHorizontal.copy(z = -holdAltitude)
             activeTarget = target
@@ -473,13 +472,15 @@ internal class PointToPointAutopilot(
         ) > MOTION_EPSILON_METERS
         val target = landingHorizontal.copy(z = -commandedAltitude)
         activeTarget = target
-        lastIssuedTargetFinal = scheduled.complete && !trajectoryLimited
+        // The pressure-referenced approach is deliberately open-ended. Only the latched
+        // ground-relative target can ever be final for a landing.
+        lastIssuedTargetFinal = false
         return PositionControlTarget(
             localPositionNedMeters = target,
             localVelocityFeedForwardNedMetersPerSecond = Vector3d(
                 0.0,
                 0.0,
-                if (trajectoryLimited) 0.0 else -scheduled.verticalVelocityMetersPerSecond,
+                if (trajectoryLimited) 0.0 else scheduled.descentRateMetersPerSecond,
             ),
             yawNedRadians = yawNedRadians,
         )
@@ -489,18 +490,20 @@ internal class PointToPointAutopilot(
         groundRangeDecision = groundRangeLandingAid.update(
             nowNanos = input.timestampNanos,
             observation = input.groundRange,
-            estimatedAltitudeAboveOriginMeters =
-                input.flightController.estimate.altitudeAboveOriginMeters,
-            landingGroundAltitudeAboveOriginMeters = landingGroundAltitudeMeters,
             attitudeBodyToNed = input.flightController.estimate.attitudeBodyToNed,
             maximumTrajectoryLeadMeters = config.maximumTrajectoryLeadMeters,
         )
     }
 
-    private fun landingRangeIssue(): AutopilotIssue? {
+    private fun landingRangeIssue(input: AutopilotInput): AutopilotIssue? {
+        if (!input.groundRangeSensorOperational) {
+            return issue(
+                AutopilotIssueCode.GROUND_RANGE_UNUSABLE,
+                "Landing descent is holding because the downward rangefinder is not operational",
+            )
+        }
         if (
-            groundRangeDecision.state != LandingRangeAidState.HOLDING_FOR_VALID_RANGE ||
-            !groundRangeDecision.lossGraceExpired
+            groundRangeDecision.state != LandingRangeAidState.HOLDING_FOR_VALID_RANGE
         ) return null
         val reason = groundRangeDecision.rejection?.name ?: "UNAVAILABLE"
         return issue(
@@ -636,6 +639,12 @@ internal class PointToPointAutopilot(
     /** Ensures a required landing aid is physically plausible before committing to takeoff. */
     private fun preflightGroundRangeIssue(input: AutopilotInput): AutopilotIssue? {
         if (!config.requireGroundRangeForTouchdown) return null
+        if (!input.groundRangeSensorOperational) {
+            return issue(
+                AutopilotIssueCode.GROUND_RANGE_UNUSABLE,
+                "The board does not report the downward rangefinder operational",
+            )
+        }
         val observation = input.groundRange ?: return issue(
             AutopilotIssueCode.GROUND_RANGE_UNUSABLE,
             "A live downward rangefinder sample is required before autonomous arming",
@@ -665,7 +674,7 @@ internal class PointToPointAutopilot(
         val verticalDistance = observation.distanceMeters * bodyDownInNed.z
         if (
             !verticalDistance.isFinite() || verticalDistance <= 0.0 ||
-            verticalDistance > config.groundRangeReleaseHeightMeters
+            observation.distanceMeters > config.groundRangeEngageHeightMeters
         ) {
             return issue(
                 AutopilotIssueCode.GROUND_RANGE_UNUSABLE,
@@ -744,24 +753,12 @@ internal class PointToPointAutopilot(
             ),
         )
         if (
-            abs(flightPlan.destinationGroundAltitudeAboveOriginMeters) >
-            config.maximumDestinationGroundOffsetMeters
-        ) add(
-            issue(
-                AutopilotIssueCode.DESTINATION_GROUND_OFFSET_EXCEEDED,
-                "Destination ground offset exceeds the configured " +
-                    "${config.maximumDestinationGroundOffsetMeters}m magnitude limit",
-            ),
-        )
-        val highestEndpoint = max(0.0, flightPlan.destinationGroundAltitudeAboveOriginMeters)
-        if (
-            flightPlan.targetAltitudeAboveOriginMeters - highestEndpoint <
-            config.minimumCruiseClearanceMeters
+            flightPlan.targetAltitudeAboveOriginMeters < config.minimumCruiseClearanceMeters
         ) add(
             issue(
                 AutopilotIssueCode.INSUFFICIENT_CRUISE_CLEARANCE,
-                "Cruise altitude must clear both endpoint surfaces by at least " +
-                    "${config.minimumCruiseClearanceMeters}m",
+                "Cruise altitude must be at least ${config.minimumCruiseClearanceMeters}m " +
+                    "above the takeoff surface; route clearance remains a safety-provider gate",
             ),
         )
     }
@@ -829,24 +826,16 @@ internal class PointToPointAutopilot(
     private fun beginLanding(
         input: AutopilotInput,
         horizontal: Vector3d,
-        groundAltitudeMeters: Double,
     ) {
-        val initialAltitude = max(
-            groundAltitudeMeters,
-            input.flightController.estimate.altitudeAboveOriginMeters
-                ?: flightPlan.targetAltitudeAboveOriginMeters,
-        )
+        val initialAltitude = input.flightController.estimate.altitudeAboveOriginMeters
+            ?: flightPlan.targetAltitudeAboveOriginMeters
         transition(AutopilotPhase.LANDING, input.timestampNanos)
         landingCommittedToTouchdown = false
         landingHorizontal = Vector3d(horizontal.x, horizontal.y, 0.0)
-        landingGroundAltitudeMeters = groundAltitudeMeters
         landingInitialAltitudeMeters = initialAltitude
-        landingProfile = TwoRateLandingDescentProfile(
+        landingProfile = LandingApproachDescentProfile(
             initialAltitudeAboveOriginMeters = initialAltitude,
-            groundAltitudeAboveOriginMeters = groundAltitudeMeters,
-            flareHeightMeters = config.flareHeightMeters,
-            descentRateMetersPerSecond = config.landingDescentRateMetersPerSecond,
-            finalDescentRateMetersPerSecond = config.finalDescentRateMetersPerSecond,
+            maximumDescentRateMetersPerSecond = config.landingDescentRateMetersPerSecond,
             maximumAccelerationMetersPerSecondSquared =
                 config.landingMaximumAccelerationMetersPerSecondSquared,
         )
@@ -874,12 +863,6 @@ internal class PointToPointAutopilot(
         beginLanding(
             input = input,
             horizontal = position,
-            // No terrain surface is available between endpoints. Use the higher known endpoint as
-            // a conservative floor; a real terrain/AGL provider remains mandatory for flight.
-            groundAltitudeMeters = max(
-                0.0,
-                flightPlan.destinationGroundAltitudeAboveOriginMeters,
-            ),
         )
         landingCommittedToTouchdown = true
     }
@@ -917,12 +900,19 @@ internal class PointToPointAutopilot(
         val now = input.timestampNanos
         val landing = input.landingObservation
         val estimate = input.flightController.estimate
-        val position = estimate.localPositionNedMeters
-        val velocity = estimate.localVelocityNedMetersPerSecond
+        // Touchdown uses only horizontal GNSS state plus range-derived vertical motion. Full local
+        // NED vectors deliberately remain unused because their z components depend on pressure.
+        val position = estimate.horizontalPositionNedMeters
+        val velocity = estimate.horizontalVelocityNedMetersPerSecond
         val groundRangeConfirmsProximity = !config.requireGroundRangeForTouchdown ||
             groundRangeDecision.state == LandingRangeAidState.ACTIVE &&
             (groundRangeDecision.verticalDistanceMeters ?: Double.POSITIVE_INFINITY) <=
             config.maximumTouchdownGroundRangeMeters
+        val rangeVerticalSpeedSafe = !config.requireGroundRangeForTouchdown ||
+            abs(
+                groundRangeDecision.verticalVelocityMetersPerSecond
+                    ?: Double.POSITIVE_INFINITY,
+            ) <= config.maximumTouchdownVerticalSpeedMetersPerSecond
         val valid = airborneObserved &&
             landing.state == LandedState.ON_GROUND &&
             isFresh(
@@ -935,11 +925,8 @@ internal class PointToPointAutopilot(
             velocity != null &&
             hypot(position.x - landingHorizontal.x, position.y - landingHorizontal.y) <=
             config.touchdownHorizontalToleranceMeters &&
-            abs((estimate.altitudeAboveOriginMeters ?: Double.POSITIVE_INFINITY) -
-                landingGroundAltitudeMeters) <= config.touchdownAltitudeToleranceMeters &&
             hypot(velocity.x, velocity.y) <= config.maximumTouchdownHorizontalSpeedMetersPerSecond &&
-            abs(estimate.verticalVelocityMetersPerSecond ?: Double.POSITIVE_INFINITY) <=
-            config.maximumTouchdownVerticalSpeedMetersPerSecond
+            rangeVerticalSpeedSafe
         if (!valid) {
             touchdownSinceNanos = null
             return false

@@ -2,6 +2,9 @@
 
 The Android-free geographic rules used by Shahbaz. It performs geodesic calculations and deterministic parsing or formatting without knowing about screens, resources, sensors, or lifecycle.
 
+See the [project overview](../../README.md) for how these calculations support setup, dashboard
+presentation, and autonomous route policy.
+
 ## Responsibilities
 
 - Calculate WGS-84 ellipsoidal distance with a finite antipodal fallback.
@@ -28,7 +31,8 @@ All production declarations use package `ir.hrka.shahbaz.core.domain`.
 - `parseCoordinatePair(input)` and `formatCoordinate(coordinate)` convert between text and `GeoCoordinate`.
 - `formatDistance(distanceMeters)` renders meters below 1 km and kilometers otherwise.
 
-Compass directions, heading normalization, and angular deviations belong to the standalone `:compass` Android library rather than this geographic domain module.
+Compass directions, heading normalization, and angular deviations belong to the standalone
+`:core:compass` Android library rather than this geographic domain module.
 
 ## Dependency direction
 
@@ -37,8 +41,12 @@ graph LR
   domain[":core:domain"]
   model[":core:model"]
   map[":feature:map:impl"]
+  dashboard[":feature:dashboard:impl"]
+  autopilot[":core:autopilot"]
 
   map -.->|implementation| domain
+  dashboard -.->|implementation| domain
+  autopilot -.->|implementation| domain
   domain -->|api| model
 ```
 

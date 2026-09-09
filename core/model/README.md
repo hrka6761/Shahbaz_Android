@@ -2,12 +2,16 @@
 
 The smallest shared model layer. It contains Android-free value objects that can cross module boundaries without pulling in UI, platform, or data-source dependencies.
 
+See the [project overview](../../README.md) for the full lifetime of a `FlightPlan` from setup to
+autonomous policy.
+
 ## Responsibilities
 
 - Represent a latitude/longitude pair in decimal degrees.
 - Enforce finite values and the inclusive geographic ranges at construction time.
-- Represent a confirmed flight as fixed origin/destination coordinates, a positive cruise height
-  above the takeoff surface, and the signed destination-ground elevation relative to takeoff.
+- Represent a confirmed flight as fixed origin/destination coordinates and a positive cruise
+  height above the takeoff surface. Destination-ground distance is a live landing-sensor
+  measurement, not user input.
 - Provide stable shared types for domain calculations and cross-feature handoff.
 - Remain a plain Kotlin/JVM module with no Android or Compose dependency.
 
@@ -18,16 +22,15 @@ The smallest shared model layer. It contains Android-free value objects that can
 | `src/main/kotlin/ir/hrka/shahbaz/core/model/GeoCoordinate.kt` | Production model in package `ir.hrka.shahbaz.core.model`. |
 | `src/main/kotlin/ir/hrka/shahbaz/core/model/FlightPlan.kt` | Immutable validated setup snapshot shared with flight monitoring. |
 | `src/test/kotlin/ir/hrka/shahbaz/core/model/GeoCoordinateTest.kt` | Boundary, range, and non-finite input tests. |
-| `src/test/kotlin/ir/hrka/shahbaz/core/model/FlightPlanTest.kt` | Fixed-coordinate and ordered altitude-profile invariants. |
+| `src/test/kotlin/ir/hrka/shahbaz/core/model/FlightPlanTest.kt` | Fixed-coordinate and positive cruise-altitude invariants. |
 
 ## Public entry points
 
 - `GeoCoordinate(latitude, longitude)` is an immutable validated coordinate. Construction throws `IllegalArgumentException` when either component is non-finite or outside latitude `-90..90` and longitude `-180..180`.
-- `FlightPlan(origin, destination, targetAltitudeAboveOriginMeters,
-  destinationGroundAltitudeAboveOriginMeters)` is an immutable setup snapshot. Its origin does not
-  move with later live-location updates. Its target cruise altitude must be finite and greater than
-  zero; its finite, signed destination-ground elevation must be strictly below that cruise
-  altitude. Ground elevation `0.0` means the takeoff and landing surfaces are level.
+- `FlightPlan(origin, destination, targetAltitudeAboveOriginMeters)` is an immutable setup
+  snapshot. Its origin does not move with later live-location updates, and its target cruise
+  altitude must be finite and greater than zero. The landing controller obtains destination-ground
+  distance from the downward rangefinder during descent.
 
 ## Dependency direction
 
@@ -35,10 +38,16 @@ The smallest shared model layer. It contains Android-free value objects that can
 graph RL
   model[":core:model"]
   domain[":core:domain"]
-  map[":feature:map:impl"]
+  featuremap[":feature:map:impl"]
+  dashboard[":feature:dashboard:impl"]
+  coremap[":core:map"]
+  autopilot[":core:autopilot"]
 
   domain -->|api| model
-  map -->|api| model
+  featuremap -->|api| model
+  dashboard -->|api| model
+  coremap -->|api| model
+  autopilot -->|api| model
 ```
 
 `:core:model` has no project dependencies. It must not depend on Android, a feature, or `:app`.
@@ -59,11 +68,12 @@ val plan = FlightPlan(
     origin = tehran,
     destination = GeoCoordinate(latitude = 35.7000, longitude = 51.4100),
     targetAltitudeAboveOriginMeters = 50.0,
-    destinationGroundAltitudeAboveOriginMeters = 8.0,
 )
 ```
 
-Consumers of `:core:domain` or `:feature:map:impl` can also see `GeoCoordinate` because those modules expose `:core:model` with `api`.
+Consumers of `:core:domain`, `:core:map`, `:core:autopilot`, `:feature:map:impl`, or
+`:feature:dashboard:impl` can also see these types because those modules expose `:core:model` with
+`api`.
 
 ## Resource ownership
 

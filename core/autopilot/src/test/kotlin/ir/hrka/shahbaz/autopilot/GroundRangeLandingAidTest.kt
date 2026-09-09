@@ -5,199 +5,222 @@ import kotlin.math.PI
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** Complete state and rejection coverage for the final-descent range handover. */
+/** State, safety-boundary, and rejection coverage for range-only terminal landing. */
 class GroundRangeLandingAidTest {
     private val config = AutopilotConfig(
         groundRangeRequiredConsecutiveSamples = 3,
-        groundRangeMaximumBarometerDisagreementMeters = 2.0,
+        touchdownGroundRangeMeters = 0.15,
     )
 
     @Test
-    fun `three distinct continuous samples engage and repeated frames never count twice`() {
+    fun `first fresh sample at exactly two metres immediately transfers height ownership`() {
+        val output = decision(
+            GroundRangeLandingAid(config),
+            now = 1_000.ms,
+            observation = observation(2.0, 1_000.ms),
+        )
+
+        assertEquals(LandingRangeAidState.ACQUIRING, output.state)
+        assertTrue(output.controlsGroundRelativeHeight)
+        assertFalse(output.controlsFinalDescent)
+        assertEquals(2.0, output.verticalDistanceMeters!!, TOLERANCE)
+        assertEquals(2.0, output.targetVerticalDistanceMeters!!, TOLERANCE)
+        assertEquals(0.0, output.descentFeedForwardMetersPerSecond, 0.0)
+    }
+
+    @Test
+    fun `three distinct continuous samples engage and duplicate frames never count twice`() {
         val aid = GroundRangeLandingAid(config)
         val first = observation(1.50, 1_000.ms)
 
         assertEquals(
             LandingRangeAidState.ACQUIRING,
-            decision(aid, 1_000.ms, first, altitude = 1.50).state,
+            decision(aid, 1_000.ms, first).state,
         )
         assertEquals(
             LandingRangeAidState.ACQUIRING,
-            decision(aid, 1_010.ms, first, altitude = 1.50).state,
+            decision(aid, 1_010.ms, first).state,
         )
         assertEquals(
             LandingRangeAidState.ACQUIRING,
-            decision(aid, 1_050.ms, observation(1.49, 1_050.ms), altitude = 1.49).state,
+            decision(aid, 1_050.ms, observation(1.49, 1_050.ms)).state,
         )
 
-        val engaged = decision(
-            aid,
-            1_100.ms,
-            observation(1.48, 1_100.ms),
-            altitude = 1.48,
-        )
+        val engaged = decision(aid, 1_100.ms, observation(1.48, 1_100.ms))
         assertEquals(LandingRangeAidState.ACTIVE, engaged.state)
+        assertTrue(engaged.controlsGroundRelativeHeight)
         assertTrue(engaged.controlsFinalDescent)
         assertEquals(1.48, engaged.targetVerticalDistanceMeters!!, TOLERANCE)
+        assertEquals(-0.2, engaged.verticalVelocityMetersPerSecond!!, TOLERANCE)
     }
 
     @Test
-    fun `active aid translates AGL error into the existing controller altitude coordinate`() {
+    fun `active target descends from range only and stops at calibrated gear clearance`() {
+        val aid = engagedAid()
+
+        val advancing = decision(aid, 1_200.ms, observation(1.43, 1_200.ms))
+        assertEquals(1.455, advancing.targetVerticalDistanceMeters!!, TOLERANCE)
+        assertEquals(-0.5, advancing.verticalVelocityMetersPerSecond!!, TOLERANCE)
+        assertEquals(
+            config.finalDescentRateMetersPerSecond,
+            advancing.descentFeedForwardMetersPerSecond,
+            0.0,
+        )
+
+        val atClearance = decision(aid, 10_000.ms, observation(0.15, 10_000.ms), lead = 3.0)
+        assertEquals(
+            config.touchdownGroundRangeMeters,
+            atClearance.targetVerticalDistanceMeters!!,
+            TOLERANCE,
+        )
+        assertEquals(0.0, atClearance.descentFeedForwardMetersPerSecond, 0.0)
+        assertTrue(atClearance.controlsFinalDescent)
+    }
+
+    @Test
+    fun `trajectory target cannot lead the measured surface by more than configured distance`() {
         val aid = engagedAid()
 
         val output = decision(
             aid,
-            now = 1_200.ms,
-            observation = observation(1.43, 1_200.ms),
-            altitude = 1.43,
+            now = 5_100.ms,
+            observation = observation(1.40, 5_100.ms),
+            lead = 0.10,
         )
 
-        // 100 ms at 0.25 m/s advances the AGL target from 1.48 m to 1.455 m.
-        assertEquals(1.455, output.targetVerticalDistanceMeters!!, TOLERANCE)
-        assertEquals(1.455, output.controllerAltitudeTargetMeters!!, TOLERANCE)
-        assertEquals(0.25, output.descentFeedForwardMetersPerSecond, TOLERANCE)
+        assertEquals(1.30, output.targetVerticalDistanceMeters!!, TOLERANCE)
     }
 
     @Test
-    fun `duplicate timestamp cannot reinterpret an accepted range or move the target`() {
+    fun `duplicate timestamp cannot reinterpret range or advance target clock`() {
         val aid = engagedAid()
-        val accepted = decision(
-            aid,
-            now = 1_200.ms,
-            observation = observation(1.43, 1_200.ms),
-            altitude = 1.43,
-        )
+        val accepted = decision(aid, 1_200.ms, observation(1.43, 1_200.ms))
 
         val inconsistentDuplicate = decision(
             aid,
             now = 1_210.ms,
             observation = observation(1.30, 1_200.ms),
-            altitude = 1.43,
+            attitude = Quaterniond.fromEuler(0.1, 0.0, 0.0),
         )
 
+        assertEquals(
+            accepted.verticalDistanceMeters!!,
+            inconsistentDuplicate.verticalDistanceMeters!!,
+            TOLERANCE,
+        )
         assertEquals(
             accepted.targetVerticalDistanceMeters!!,
             inconsistentDuplicate.targetVerticalDistanceMeters!!,
             TOLERANCE,
         )
-        assertEquals(
-            accepted.controllerAltitudeTargetMeters!!,
-            inconsistentDuplicate.controllerAltitudeTargetMeters!!,
-            TOLERANCE,
-        )
     }
 
     @Test
-    fun `missing range is ignored high above handover and holds near the surface`() {
+    fun `missing range is ignored before proximity and holds after first accepted sample`() {
         val highAid = GroundRangeLandingAid(config)
-        val high = decision(highAid, 1_000.ms, null, altitude = 3.0)
+        val high = decision(highAid, 1_000.ms, null)
         assertEquals(LandingRangeAidState.INACTIVE, high.state)
         assertFalse(high.lossGraceExpired)
+        assertFalse(high.controlsGroundRelativeHeight)
 
         val lowAid = GroundRangeLandingAid(config)
-        val low = decision(lowAid, 1_000.ms, null, altitude = 2.1)
+        decision(lowAid, 1_000.ms, observation(1.9, 1_000.ms))
+        val low = decision(lowAid, 1_010.ms, null)
         assertEquals(LandingRangeAidState.HOLDING_FOR_VALID_RANGE, low.state)
-        assertTrue(low.lossGraceExpired)
+        assertFalse(low.lossGraceExpired)
         assertEquals(GroundRangeRejection.MISSING, low.rejection)
-        assertNull(low.controllerAltitudeTargetMeters)
+        assertNull(low.targetVerticalDistanceMeters)
     }
 
     @Test
     fun `active sensor loss holds immediately and exposes grace expiry`() {
         val aid = engagedAid()
 
-        val briefLoss = decision(aid, 1_200.ms, null, altitude = 1.48)
+        val briefLoss = decision(aid, 1_200.ms, null)
         assertEquals(LandingRangeAidState.HOLDING_FOR_VALID_RANGE, briefLoss.state)
         assertFalse(briefLoss.lossGraceExpired)
 
-        val prolongedLoss = decision(aid, 1_401.ms, null, altitude = 1.48)
+        val prolongedLoss = decision(aid, 1_401.ms, null)
         assertEquals(LandingRangeAidState.HOLDING_FOR_VALID_RANGE, prolongedLoss.state)
         assertTrue(prolongedLoss.lossGraceExpired)
     }
 
     @Test
-    fun `recovery rebases descent time instead of catching up through the invalid interval`() {
+    fun `recovery rebases descent time instead of catching up through invalid interval`() {
         val aid = engagedAid()
-        val beforeLoss = decision(
-            aid,
-            1_200.ms,
-            observation(1.43, 1_200.ms),
-            altitude = 1.43,
-        )
+        val beforeLoss = decision(aid, 1_200.ms, observation(1.43, 1_200.ms))
         assertEquals(1.455, beforeLoss.targetVerticalDistanceMeters!!, TOLERANCE)
 
         assertEquals(
             LandingRangeAidState.HOLDING_FOR_VALID_RANGE,
-            decision(aid, 2_200.ms, null, altitude = 1.43).state,
+            decision(aid, 2_200.ms, null).state,
         )
-        val recovered = decision(
-            aid,
-            2_250.ms,
-            observation(1.42, 2_250.ms),
-            altitude = 1.42,
-        )
+        val recovered = decision(aid, 2_250.ms, observation(1.42, 2_250.ms))
         assertEquals(1.455, recovered.targetVerticalDistanceMeters!!, TOLERANCE)
 
-        val resumed = decision(
-            aid,
-            2_350.ms,
-            observation(1.40, 2_350.ms),
-            altitude = 1.40,
-        )
+        val resumed = decision(aid, 2_350.ms, observation(1.40, 2_350.ms))
         assertEquals(1.430, resumed.targetVerticalDistanceMeters!!, TOLERANCE)
     }
 
     @Test
-    fun `every observation rejection is explicit and cannot control descent`() {
+    fun `acquisition restarts after sample gap and does not prematurely activate`() {
+        val aid = GroundRangeLandingAid(config)
+        decision(aid, 1_000.ms, observation(1.8, 1_000.ms))
+        decision(aid, 1_050.ms, observation(1.79, 1_050.ms))
+
+        val afterGap = decision(aid, 1_251.ms, observation(1.78, 1_251.ms))
+        val second = decision(aid, 1_301.ms, observation(1.77, 1_301.ms))
+        val third = decision(aid, 1_351.ms, observation(1.76, 1_351.ms))
+
+        assertEquals(LandingRangeAidState.ACQUIRING, afterGap.state)
+        assertEquals(LandingRangeAidState.ACQUIRING, second.state)
+        assertEquals(LandingRangeAidState.ACTIVE, third.state)
+    }
+
+    @Test
+    fun `every observation rejection is explicit and cannot own terminal height`() {
         val stale = decision(
             GroundRangeLandingAid(config),
             1_000.ms,
             observation(1.0, 700.ms),
-            altitude = 1.0,
         )
         val future = decision(
             GroundRangeLandingAid(config),
             1_000.ms,
             observation(1.0, 1_001.ms),
-            altitude = 1.0,
         )
         val lowQuality = decision(
             GroundRangeLandingAid(config),
             1_000.ms,
             observation(1.0, 1_000.ms, quality = 49),
-            altitude = 1.0,
         )
         val tilted = decision(
             GroundRangeLandingAid(config),
             1_000.ms,
             observation(1.0, 1_000.ms),
-            altitude = 1.0,
             attitude = Quaterniond.fromEuler(PI / 4.0, 0.0, 0.0),
         )
-        val disagreement = decision(
+        val aboveRange = decision(
             GroundRangeLandingAid(config),
             1_000.ms,
-            observation(1.0, 1_000.ms),
-            altitude = 3.1,
+            observation(2.000_001, 1_000.ms),
         )
 
         val discontinuousAid = GroundRangeLandingAid(config)
-        decision(discontinuousAid, 1_000.ms, observation(1.8, 1_000.ms), altitude = 1.8)
+        decision(discontinuousAid, 1_000.ms, observation(1.8, 1_000.ms))
         val discontinuity = decision(
             discontinuousAid,
             1_050.ms,
             observation(1.0, 1_050.ms),
-            altitude = 1.0,
         )
         val regression = decision(
             discontinuousAid,
             1_060.ms,
             observation(1.8, 999.ms),
-            altitude = 1.8,
         )
 
         val results = listOf(
@@ -205,18 +228,42 @@ class GroundRangeLandingAidTest {
             future to GroundRangeRejection.STALE_OR_FUTURE,
             lowQuality to GroundRangeRejection.LOW_QUALITY,
             tilted to GroundRangeRejection.EXCESSIVE_TILT,
-            disagreement to GroundRangeRejection.BAROMETER_DISAGREEMENT,
+            aboveRange to GroundRangeRejection.OUTSIDE_CONTROL_RANGE,
             discontinuity to GroundRangeRejection.DISCONTINUITY,
             regression to GroundRangeRejection.TIMESTAMP_REGRESSION,
         )
         results.forEach { (result, expected) ->
             assertEquals(expected, result.rejection)
+            assertFalse(result.controlsGroundRelativeHeight)
             assertFalse(result.controlsFinalDescent)
         }
     }
 
     @Test
-    fun `observation and range configuration reject every invalid boundary`() {
+    fun `tilt projection converts slant range into vertical height`() {
+        val output = decision(
+            GroundRangeLandingAid(config),
+            1_000.ms,
+            observation(2.0, 1_000.ms),
+            attitude = Quaterniond.fromEuler(PI / 6.0, 0.0, 0.0),
+        )
+
+        assertEquals(2.0 * kotlin.math.cos(PI / 6.0), output.verticalDistanceMeters!!, TOLERANCE)
+    }
+
+    @Test
+    fun `reset clears terminal handover latch and acquired trajectory`() {
+        val aid = engagedAid()
+        aid.reset()
+
+        val output = decision(aid, 1_200.ms, null)
+
+        assertEquals(LandingRangeAidState.INACTIVE, output.state)
+        assertFalse(output.lossGraceExpired)
+    }
+
+    @Test
+    fun `observation configuration and update reject every invalid boundary`() {
         listOf(Double.NaN, Double.NEGATIVE_INFINITY, 0.0, -0.1).forEach { distance ->
             assertThrows(IllegalArgumentException::class.java) {
                 AutopilotGroundRangeObservation(distance, 100, 0L)
@@ -234,32 +281,46 @@ class GroundRangeLandingAidTest {
             AutopilotConfig(groundRangeRequiredConsecutiveSamples = 1)
         }
         assertThrows(IllegalArgumentException::class.java) {
+            AutopilotConfig(touchdownGroundRangeMeters = 0.0)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            AutopilotConfig(touchdownGroundRangeMeters = 2.0)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
             AutopilotConfig(
-                groundRangeEngageHeightMeters = 2.0,
-                groundRangeReleaseHeightMeters = 2.0,
+                touchdownGroundRangeMeters = 0.6,
+                maximumTouchdownGroundRangeMeters = 0.5,
             )
+        }
+
+        val aid = GroundRangeLandingAid(config)
+        assertThrows(IllegalArgumentException::class.java) {
+            aid.update(-1L, null, Quaterniond.IDENTITY, 1.0)
+        }
+        listOf(0.0, -1.0, Double.NaN, Double.POSITIVE_INFINITY).forEach { lead ->
+            assertThrows(IllegalArgumentException::class.java) {
+                aid.update(0L, null, Quaterniond.IDENTITY, lead)
+            }
         }
     }
 
     private fun engagedAid(): GroundRangeLandingAid = GroundRangeLandingAid(config).also { aid ->
-        decision(aid, 1_000.ms, observation(1.50, 1_000.ms), altitude = 1.50)
-        decision(aid, 1_050.ms, observation(1.49, 1_050.ms), altitude = 1.49)
-        decision(aid, 1_100.ms, observation(1.48, 1_100.ms), altitude = 1.48)
+        decision(aid, 1_000.ms, observation(1.50, 1_000.ms))
+        decision(aid, 1_050.ms, observation(1.49, 1_050.ms))
+        decision(aid, 1_100.ms, observation(1.48, 1_100.ms))
     }
 
     private fun decision(
         aid: GroundRangeLandingAid,
         now: Long,
         observation: AutopilotGroundRangeObservation?,
-        altitude: Double?,
         attitude: Quaterniond = Quaterniond.IDENTITY,
+        lead: Double = 3.0,
     ) = aid.update(
         nowNanos = now,
         observation = observation,
-        estimatedAltitudeAboveOriginMeters = altitude,
-        landingGroundAltitudeAboveOriginMeters = 0.0,
         attitudeBodyToNed = attitude,
-        maximumTrajectoryLeadMeters = 3.0,
+        maximumTrajectoryLeadMeters = lead,
     )
 
     private fun observation(distance: Double, timestamp: Long, quality: Int = 100) =

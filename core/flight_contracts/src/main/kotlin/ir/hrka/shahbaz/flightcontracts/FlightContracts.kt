@@ -111,6 +111,35 @@ data class PositionControlTarget(
     }
 }
 
+/**
+ * Holds horizontal local position while controlling vertical height from a downward rangefinder.
+ *
+ * Unlike [PositionControlTarget], this target deliberately has no local-NED altitude. The flight
+ * controller must close its vertical position and velocity loops from fresh ground-relative range
+ * observations, so barometric altitude cannot silently become the terminal-landing height source.
+ */
+data class GroundRelativePositionControlTarget(
+    /** Horizontal local-NED target. The z component is required to be zero and is ignored. */
+    val horizontalPositionNedMeters: Vector3d,
+    /** Desired vertical distance between the downward sensor and the observed surface. */
+    val heightAboveGroundMeters: Double,
+    /** Positive downward feed-forward speed. */
+    val descentRateFeedForwardMetersPerSecond: Double = 0.0,
+    val yawNedRadians: Double? = null,
+    val yawRateFeedForwardRadPerSecond: Double = 0.0,
+) : FlightControlSetpoint {
+    init {
+        require(horizontalPositionNedMeters.z == 0.0)
+        require(heightAboveGroundMeters.isFinite() && heightAboveGroundMeters >= 0.0)
+        require(
+            descentRateFeedForwardMetersPerSecond.isFinite() &&
+                descentRateFeedForwardMetersPerSecond >= 0.0,
+        )
+        require(yawNedRadians == null || yawNedRadians.isFinite())
+        require(yawRateFeedForwardRadPerSecond.isFinite())
+    }
+}
+
 data class FlightControlCommand(
     val sequence: Long,
     val issuedAtNanos: Long,
@@ -161,19 +190,44 @@ data class VehicleStateEstimate(
     val angularVelocityBodyRadPerSecond: Vector3d? = null,
     val localPositionNedMeters: Vector3d? = null,
     val localVelocityNedMetersPerSecond: Vector3d? = null,
+    /** Horizontal local position with z fixed to zero; it does not require pressure altitude. */
+    val horizontalPositionNedMeters: Vector3d? = null,
+    /** Horizontal local velocity with z fixed to zero; it does not require pressure altitude. */
+    val horizontalVelocityNedMetersPerSecond: Vector3d? = null,
     val altitudeAboveOriginMeters: Double? = null,
     val verticalVelocityMetersPerSecond: Double? = null,
+    /** Tilt-corrected downward-range height, independent of pressure altitude. */
+    val heightAboveGroundMeters: Double? = null,
+    /** Range-derived height rate; positive means moving away from the surface. */
+    val groundRelativeVerticalVelocityMetersPerSecond: Double? = null,
     val attitudeObservedAtNanos: Long? = null,
     val angularVelocityObservedAtNanos: Long? = null,
     val altitudeObservedAtNanos: Long? = null,
     val verticalVelocityObservedAtNanos: Long? = null,
     val positionObservedAtNanos: Long? = null,
     val velocityObservedAtNanos: Long? = null,
+    val horizontalPositionObservedAtNanos: Long? = null,
+    val horizontalVelocityObservedAtNanos: Long? = null,
+    val groundRangeObservedAtNanos: Long? = null,
+    val groundRelativeVerticalVelocityObservedAtNanos: Long? = null,
 ) {
     init {
         require(attitudeBodyToNed.norm() > 1e-9)
         require(altitudeAboveOriginMeters == null || altitudeAboveOriginMeters.isFinite())
         require(verticalVelocityMetersPerSecond == null || verticalVelocityMetersPerSecond.isFinite())
+        require(horizontalPositionNedMeters == null || horizontalPositionNedMeters.z == 0.0)
+        require(
+            horizontalVelocityNedMetersPerSecond == null ||
+                horizontalVelocityNedMetersPerSecond.z == 0.0,
+        )
+        require(
+            heightAboveGroundMeters == null ||
+                heightAboveGroundMeters.isFinite() && heightAboveGroundMeters > 0.0,
+        )
+        require(
+            groundRelativeVerticalVelocityMetersPerSecond == null ||
+                groundRelativeVerticalVelocityMetersPerSecond.isFinite(),
+        )
         require(
             listOfNotNull(
                 attitudeObservedAtNanos,
@@ -182,6 +236,10 @@ data class VehicleStateEstimate(
                 verticalVelocityObservedAtNanos,
                 positionObservedAtNanos,
                 velocityObservedAtNanos,
+                horizontalPositionObservedAtNanos,
+                horizontalVelocityObservedAtNanos,
+                groundRangeObservedAtNanos,
+                groundRelativeVerticalVelocityObservedAtNanos,
             ).all { it >= 0L },
         )
     }

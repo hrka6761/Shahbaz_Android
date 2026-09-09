@@ -100,7 +100,6 @@ class AutopilotControlsPresentationTest {
             origin = GeoCoordinate(latitude = 35.7, longitude = 51.3),
             destination = GeoCoordinate(latitude = 35.71, longitude = 51.31),
             targetAltitudeAboveOriginMeters = 30.0,
-            destinationGroundAltitudeAboveOriginMeters = 0.0,
         ),
         issues = issues,
     )

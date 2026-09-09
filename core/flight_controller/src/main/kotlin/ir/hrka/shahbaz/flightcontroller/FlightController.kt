@@ -459,6 +459,50 @@ private class DefaultFlightController(
                         add(issue(FlightControllerHealthIssueCode.VELOCITY_UNAVAILABLE, "Position target requires complete local NED velocity"))
                     }
                 }
+                is GroundRelativePositionControlTarget -> {
+                    if (
+                        estimate.horizontalPositionNedMeters == null ||
+                        !estimate.horizontalPositionObservedAtNanos.isFreshAt(
+                            now,
+                            millisToNanos(config.positionSensorMaxAgeMillis),
+                        )
+                    ) {
+                        add(
+                            issue(
+                                FlightControllerHealthIssueCode.POSITION_UNAVAILABLE,
+                                "Ground-relative target requires fresh horizontal position",
+                            ),
+                        )
+                    }
+                    if (
+                        estimate.horizontalVelocityNedMetersPerSecond == null ||
+                        !estimate.horizontalVelocityObservedAtNanos.isFreshAt(
+                            now,
+                            millisToNanos(config.positionSensorMaxAgeMillis),
+                        )
+                    ) {
+                        add(
+                            issue(
+                                FlightControllerHealthIssueCode.VELOCITY_UNAVAILABLE,
+                                "Ground-relative target requires fresh horizontal velocity",
+                            ),
+                        )
+                    }
+                    if (
+                        estimate.heightAboveGroundMeters == null ||
+                        !estimate.groundRangeObservedAtNanos.isFreshAt(
+                            now,
+                            millisToNanos(config.groundRangeSensorMaxAgeMillis),
+                        )
+                    ) {
+                        add(
+                            issue(
+                                FlightControllerHealthIssueCode.GROUND_RANGE_UNAVAILABLE,
+                                "Ground-relative target requires a fresh downward range",
+                            ),
+                        )
+                    }
+                }
                 is VelocityControlTarget -> if (
                     estimate.localVelocityNedMetersPerSecond == null ||
                     !estimate.velocityObservedAtNanos.isFreshAt(
@@ -774,6 +818,12 @@ private class DefaultFlightController(
                 dtSeconds,
                 allowIntegral = !previousMotorSaturated,
             )
+            is GroundRelativePositionControlTarget -> positionController.updateGroundRelative(
+                setpoint,
+                estimate,
+                dtSeconds,
+                allowIntegral = !previousMotorSaturated,
+            )
             is VelocityControlTarget -> positionController.updateVelocity(
                 setpoint,
                 estimate,
@@ -845,6 +895,11 @@ private class DefaultFlightController(
                     config.positionTargetToleranceMeters &&
                     (tracking.velocityErrorNedMetersPerSecond?.norm() ?: Double.POSITIVE_INFINITY) <=
                     config.velocityTargetToleranceMetersPerSecond
+            is GroundRelativePositionControlTarget ->
+                (tracking.positionErrorNedMeters?.norm() ?: Double.POSITIVE_INFINITY) <=
+                    config.positionTargetToleranceMeters &&
+                    (tracking.velocityErrorNedMetersPerSecond?.norm() ?: Double.POSITIVE_INFINITY) <=
+                    config.velocityTargetToleranceMetersPerSecond
             is VelocityControlTarget ->
                 (tracking.velocityErrorNedMetersPerSecond?.norm() ?: Double.POSITIVE_INFINITY) <=
                     config.velocityTargetToleranceMetersPerSecond
@@ -865,6 +920,7 @@ private class DefaultFlightController(
             FlightControllerHealthIssueCode.VERTICAL_VELOCITY_UNAVAILABLE,
             FlightControllerHealthIssueCode.POSITION_UNAVAILABLE,
             FlightControllerHealthIssueCode.VELOCITY_UNAVAILABLE,
+            FlightControllerHealthIssueCode.GROUND_RANGE_UNAVAILABLE,
         )
         val status = when {
             validation.issues.isNotEmpty() -> ControlTargetStatus.REJECTED

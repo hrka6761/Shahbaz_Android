@@ -10,9 +10,9 @@
  * A two-vertex route is drawn directly between origin and destination. Its label and summary
  * use the WGS-84 geodesic distance, while the label is placed at the spherical midpoint for
  * map presentation. A guided second step collects the drone's positive cruise altitude above
- * takeoff and the signed destination-ground elevation relative to takeoff. The remaining overlays
- * provide actionable loading/error states, camera recentering, and a compass whose dial is
- * interpreted relative to the device heading.
+ * takeoff. Destination-ground distance is measured by the downward rangefinder during landing,
+ * so it is not requested from the user. The remaining overlays provide actionable loading/error
+ * states, camera recentering, and a compass whose dial is interpreted relative to device heading.
  */
 package ir.hrka.shahbaz.feature.map
 
@@ -179,9 +179,7 @@ private val DynamicGeoJsonOptions = GeoJsonOptions(synchronousUpdate = true)
  * @param onAdvanceToCruiseAltitude Called when the destination-step Next action is activated.
  * @param onReturnToDestinationSelection Called when Previous returns to destination editing.
  * @param onCruiseAltitudeChanged Called whenever the raw cruise-altitude text changes.
- * @param onDestinationGroundAltitudeChanged Called whenever the signed destination-ground
- * elevation text changes.
- * @param onConfirmCruiseAltitude Called by the altitude-profile Next action after validation.
+ * @param onConfirmCruiseAltitude Called by the cruise-altitude Next action after validation.
  * @param onRequestPermission Called to launch the runtime location-permission request.
  * @param onOpenAppSettings Called when permission must be changed in system app settings.
  * @param onOpenLocationSettings Called when device location/GPS must be enabled.
@@ -195,7 +193,6 @@ fun MapScreen(
     onAdvanceToCruiseAltitude: () -> Unit,
     onReturnToDestinationSelection: () -> Unit,
     onCruiseAltitudeChanged: (String) -> Unit,
-    onDestinationGroundAltitudeChanged: (String) -> Unit,
     onConfirmCruiseAltitude: () -> Unit,
     onRequestPermission: () -> Unit,
     onOpenAppSettings: () -> Unit,
@@ -474,7 +471,6 @@ fun MapScreen(
             onAdvanceToCruiseAltitude = onAdvanceToCruiseAltitude,
             onReturnToDestinationSelection = onReturnToDestinationSelection,
             onCruiseAltitudeChanged = onCruiseAltitudeChanged,
-            onDestinationGroundAltitudeChanged = onDestinationGroundAltitudeChanged,
             onConfirmCruiseAltitude = onConfirmCruiseAltitude,
             onRetryMap = retryMapLoad,
             modifier = Modifier
@@ -631,10 +627,9 @@ private fun lineData(start: Position?, end: Position?): GeoJsonData {
  *
  * The destination step shows read-only origin and destination coordinates, manual edit and clear
  * actions, and the WGS-84 route distance. Its Next action appears after a destination exists. The
- * altitude step collects a positive cruise height above takeoff and a signed landing-surface
- * elevation relative to takeoff. It offers Previous without discarding either draft and keeps
- * Next visibly disabled until both values form a valid profile and a live takeoff origin remains
- * available. Inline network and map failure notices remain visible in either step.
+ * altitude step collects a positive cruise height above takeoff. It offers Previous without
+ * discarding the draft and keeps Next visibly disabled until the value is valid and a live takeoff
+ * origin remains available. Inline network and map failure notices remain visible in either step.
  *
  * @param state Current screen state used to populate route and flight-setup content.
  * @param mapReady Whether MapLibre has attached or finished loading a usable current style.
@@ -645,9 +640,7 @@ private fun lineData(start: Position?, end: Position?): GeoJsonData {
  * @param onAdvanceToCruiseAltitude Called by Next after a destination has been selected.
  * @param onReturnToDestinationSelection Called by Previous from altitude entry.
  * @param onCruiseAltitudeChanged Called whenever the raw cruise-altitude input changes.
- * @param onDestinationGroundAltitudeChanged Called whenever the raw destination-ground elevation
- * input changes.
- * @param onConfirmCruiseAltitude Called by Next when both altitude inputs are valid.
+ * @param onConfirmCruiseAltitude Called by Next when the cruise-altitude input is valid.
  * @param onRetryMap Called by the inline error action to recreate and reload the MapLibre map.
  * @param modifier Modifier applied to the panel surface; callers use it for placement, insets,
  * measurement, and width constraints.
@@ -663,7 +656,6 @@ private fun TopLocationPanel(
     onAdvanceToCruiseAltitude: () -> Unit,
     onReturnToDestinationSelection: () -> Unit,
     onCruiseAltitudeChanged: (String) -> Unit,
-    onDestinationGroundAltitudeChanged: (String) -> Unit,
     onConfirmCruiseAltitude: () -> Unit,
     onRetryMap: () -> Unit,
     modifier: Modifier = Modifier,
@@ -672,7 +664,6 @@ private fun TopLocationPanel(
     val density = LocalDensity.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val cruiseAltitudeFocusRequester = remember { FocusRequester() }
-    val destinationGroundFocusRequester = remember { FocusRequester() }
     val windowHeight = with(density) { LocalWindowInfo.current.containerSize.height.toDp() }
     val maxPanelHeight = (windowHeight * 0.62f)
         .coerceIn(160.dp, 440.dp)
@@ -682,14 +673,6 @@ private fun TopLocationPanel(
     val cruiseAltitudeMeters = state.cruiseAltitudeMeters
     val cruiseAltitudeInputIsInvalid = state.cruiseAltitudeInput.isNotBlank() &&
         cruiseAltitudeMeters == null
-    val destinationGroundAltitude = state.destinationGroundAltitudeAboveOriginMeters
-    val destinationGroundInputIsInvalid =
-        state.destinationGroundAltitudeInput.isNotBlank() &&
-            (
-                destinationGroundAltitude == null ||
-                    cruiseAltitudeMeters != null &&
-                    destinationGroundAltitude >= cruiseAltitudeMeters
-                )
     val flightPlanConfirmationBlockerMessage = when (state.flightPlanConfirmationBlocker) {
         FlightPlanConfirmationBlocker.LIVE_ORIGIN_UNAVAILABLE ->
             stringResource(R.string.takeoff_origin_unavailable)
@@ -697,7 +680,6 @@ private fun TopLocationPanel(
             stringResource(R.string.takeoff_destination_unavailable)
         FlightPlanConfirmationBlocker.NOT_ALTITUDE_STEP,
         FlightPlanConfirmationBlocker.INVALID_ALTITUDE,
-        FlightPlanConfirmationBlocker.INVALID_DESTINATION_GROUND_ALTITUDE,
         null -> null
     }
     val panelTitle = stringResource(
@@ -872,38 +854,6 @@ private fun TopLocationPanel(
                         },
                         keyboardOptions = KeyboardOptions(
                             keyboardType = KeyboardType.Decimal,
-                            imeAction = ImeAction.Next,
-                        ),
-                        keyboardActions = KeyboardActions(
-                            onNext = { destinationGroundFocusRequester.requestFocus() },
-                        ),
-                    )
-                    OutlinedTextField(
-                        value = state.destinationGroundAltitudeInput,
-                        onValueChange = onDestinationGroundAltitudeChanged,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .focusRequester(destinationGroundFocusRequester),
-                        singleLine = true,
-                        isError = destinationGroundInputIsInvalid,
-                        label = { Text(stringResource(R.string.destination_ground_altitude)) },
-                        placeholder = {
-                            Text(stringResource(R.string.destination_ground_altitude_hint))
-                        },
-                        suffix = { Text(stringResource(R.string.meters_abbreviation)) },
-                        supportingText = {
-                            Text(
-                                stringResource(
-                                    if (destinationGroundInputIsInvalid) {
-                                        R.string.invalid_destination_ground_altitude
-                                    } else {
-                                        R.string.destination_ground_altitude_help
-                                    }
-                                )
-                            )
-                        },
-                        keyboardOptions = KeyboardOptions(
-                            keyboardType = KeyboardType.Text,
                             imeAction = ImeAction.Done,
                         ),
                         keyboardActions = KeyboardActions(

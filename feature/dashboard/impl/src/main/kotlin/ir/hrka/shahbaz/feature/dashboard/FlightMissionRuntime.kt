@@ -22,6 +22,7 @@ import ir.hrka.shahbaz.flightcontracts.FlightControllerLifecycleRequest as Contr
 import ir.hrka.shahbaz.flightcontracts.FlightControllerOutput as ContractControllerOutput
 import ir.hrka.shahbaz.flightcontracts.FlightControllerSnapshot as ContractControllerSnapshot
 import ir.hrka.shahbaz.flightcontracts.GeoPoint as ContractGeoPoint
+import ir.hrka.shahbaz.flightcontracts.GroundRelativePositionControlTarget as ContractGroundRelativePositionTarget
 import ir.hrka.shahbaz.flightcontracts.LocalNavigationReference as ContractNavigationReference
 import ir.hrka.shahbaz.flightcontracts.PositionControlTarget as ContractPositionTarget
 import ir.hrka.shahbaz.flightcontracts.Quaterniond as ContractQuaternion
@@ -46,6 +47,7 @@ import ir.hrka.shahbaz.hardwareconnection.BoardConnectionState
 import ir.hrka.shahbaz.hardwareconnection.BoardMotorPulse
 import ir.hrka.shahbaz.hardwareconnection.BoardTelemetrySnapshot
 import ir.hrka.shahbaz.hardwareconnection.HardwareConnection
+import ir.hrka.shahbaz.hardwareconnection.RangefinderLifecycle
 import ir.hrka.shahbaz.hardwareconnection.SensorSample
 import ir.hrka.shahbaz.hardwareconnection.SensorState
 import java.io.Closeable
@@ -370,6 +372,9 @@ internal class FlightMissionRuntime internal constructor(
                 navigationFix = missionInputs.navigationFix,
                 landingObservation = missionInputs.landingObservation,
                 groundRange = boardTelemetry.toAutopilotGroundRangeObservation(),
+                groundRangeSensorOperational =
+                    boardTelemetry.deviceStatus?.rangefinders?.ground ==
+                    RangefinderLifecycle.LIVE,
                 safetyStatus = missionInputs.safetyStatus,
             ),
             request = drainRequest(),
@@ -536,6 +541,8 @@ internal fun BoardTelemetrySnapshot.toExternalSensorSnapshot(): ExternalSensorSn
     val pressure = ms5611.availableSample()
     val environmentTimestamp = environment?.observedTimestampNanos()
     val pressureTimestamp = pressure?.observedTimestampNanos()
+    val groundRange = groundRange.availableSample()
+    val groundRangeTimestamp = groundRange?.observedTimestampNanos()
     return ExternalSensorSnapshot(
         temperatureCelsius = if (environment != null && environmentTimestamp != null) {
             TimedSensorValue(environment.value.temperatureCelsius, environmentTimestamp)
@@ -554,6 +561,11 @@ internal fun BoardTelemetrySnapshot.toExternalSensorSnapshot(): ExternalSensorSn
         },
         altitudeAboveMeanSeaLevelMeters = if (pressure != null && pressureTimestamp != null) {
             TimedSensorValue(pressure.value.altitudeAboveMeanSeaLevelMeters, pressureTimestamp)
+        } else {
+            null
+        },
+        downwardRangeMeters = if (groundRange != null && groundRangeTimestamp != null) {
+            TimedSensorValue(groundRange.value.distanceMeters, groundRangeTimestamp)
         } else {
             null
         },
@@ -591,14 +603,25 @@ internal fun FlightControllerSnapshot.toAutopilotControllerSnapshot(): ContractC
             localPositionNedMeters = estimate.localPositionNedMeters?.toContract(),
             localVelocityNedMetersPerSecond =
                 estimate.localVelocityNedMetersPerSecond?.toContract(),
+            horizontalPositionNedMeters = estimate.horizontalPositionNedMeters?.toContract(),
+            horizontalVelocityNedMetersPerSecond =
+                estimate.horizontalVelocityNedMetersPerSecond?.toContract(),
             altitudeAboveOriginMeters = estimate.altitudeAboveOriginMeters,
             verticalVelocityMetersPerSecond = estimate.verticalVelocityMetersPerSecond,
+            heightAboveGroundMeters = estimate.heightAboveGroundMeters,
+            groundRelativeVerticalVelocityMetersPerSecond =
+                estimate.groundRelativeVerticalVelocityMetersPerSecond,
             attitudeObservedAtNanos = estimate.attitudeObservedAtNanos,
             angularVelocityObservedAtNanos = estimate.angularVelocityObservedAtNanos,
             altitudeObservedAtNanos = estimate.altitudeObservedAtNanos,
             verticalVelocityObservedAtNanos = estimate.verticalVelocityObservedAtNanos,
             positionObservedAtNanos = estimate.positionObservedAtNanos,
             velocityObservedAtNanos = estimate.velocityObservedAtNanos,
+            horizontalPositionObservedAtNanos = estimate.horizontalPositionObservedAtNanos,
+            horizontalVelocityObservedAtNanos = estimate.horizontalVelocityObservedAtNanos,
+            groundRangeObservedAtNanos = estimate.groundRangeObservedAtNanos,
+            groundRelativeVerticalVelocityObservedAtNanos =
+                estimate.groundRelativeVerticalVelocityObservedAtNanos,
         ),
         health = ContractHealth(
             inputFresh = health.inputFresh,
@@ -635,6 +658,17 @@ internal fun ContractFlightControlCommand.toControllerCommand():
                 yawNedRadians = target.yawNedRadians,
                 yawRateFeedForwardRadPerSecond = target.yawRateFeedForwardRadPerSecond,
             )
+            is ContractGroundRelativePositionTarget ->
+                ir.hrka.shahbaz.flightcontroller.GroundRelativePositionControlTarget(
+                    horizontalPositionNedMeters =
+                        target.horizontalPositionNedMeters.toController(),
+                    heightAboveGroundMeters = target.heightAboveGroundMeters,
+                    descentRateFeedForwardMetersPerSecond =
+                        target.descentRateFeedForwardMetersPerSecond,
+                    yawNedRadians = target.yawNedRadians,
+                    yawRateFeedForwardRadPerSecond =
+                        target.yawRateFeedForwardRadPerSecond,
+                )
         },
     )
 

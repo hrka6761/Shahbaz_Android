@@ -130,58 +130,36 @@ internal class SymmetricMotionProfile(
     }
 }
 
-/** One sample from a two-rate altitude descent schedule. */
-internal data class LandingDescentSample(
+/** One sample from the open-ended approach used before valid ground range is acquired. */
+internal data class LandingApproachSample(
     val altitudeAboveOriginMeters: Double,
-    /** Altitude rate: negative while descending and zero after completion. */
-    val verticalVelocityMetersPerSecond: Double,
-    val complete: Boolean,
+    /** Positive NED-down feed-forward speed. */
+    val descentRateMetersPerSecond: Double,
 )
 
 /**
- * Descends at a primary rate until the flare region, then at a slower final rate.
+ * Produces a smoothly accelerated descent with no assumed destination-ground altitude.
  *
- * This helper intentionally describes the landing altitude schedule only; stabilization and
- * actuator control remain responsibilities of the flight controller.
+ * The caller uses pressure/local altitude only during this above-range approach and limits target
+ * lead against the aircraft. The first accepted downward range at or below the engagement ceiling
+ * replaces this schedule with ground-relative control.
  */
-internal class TwoRateLandingDescentProfile(
+internal class LandingApproachDescentProfile(
     val initialAltitudeAboveOriginMeters: Double,
-    val groundAltitudeAboveOriginMeters: Double,
-    val flareHeightMeters: Double,
-    val descentRateMetersPerSecond: Double,
-    val finalDescentRateMetersPerSecond: Double,
+    val maximumDescentRateMetersPerSecond: Double,
     val maximumAccelerationMetersPerSecondSquared: Double,
 ) {
-    val flareAltitudeAboveOriginMeters: Double
-    val durationSeconds: Double
-
-    private val fastDescentProfile: SymmetricMotionProfile
-    private val finalDescentProfile: SymmetricMotionProfile
+    private val accelerationDurationSeconds: Double
 
     init {
         require(initialAltitudeAboveOriginMeters.isFinite()) {
             "Initial altitude must be finite"
         }
-        require(groundAltitudeAboveOriginMeters.isFinite()) {
-            "Ground altitude must be finite"
-        }
-        val descentDistanceMeters =
-            initialAltitudeAboveOriginMeters - groundAltitudeAboveOriginMeters
-        require(descentDistanceMeters.isFinite() && descentDistanceMeters >= 0.0) {
-            "Initial altitude must be at or above ground with a finite separation"
-        }
-        require(flareHeightMeters.isFinite() && flareHeightMeters > 0.0) {
-            "Flare height must be finite and positive"
-        }
-        require(descentRateMetersPerSecond.isFinite() && descentRateMetersPerSecond > 0.0) {
-            "Descent rate must be finite and positive"
-        }
         require(
-            finalDescentRateMetersPerSecond.isFinite() &&
-                finalDescentRateMetersPerSecond > 0.0 &&
-                finalDescentRateMetersPerSecond <= descentRateMetersPerSecond,
+            maximumDescentRateMetersPerSecond.isFinite() &&
+                maximumDescentRateMetersPerSecond > 0.0,
         ) {
-            "Final descent rate must be finite, positive, and no faster than the primary rate"
+            "Maximum descent rate must be finite and positive"
         }
         require(
             maximumAccelerationMetersPerSecondSquared.isFinite() &&
@@ -190,63 +168,34 @@ internal class TwoRateLandingDescentProfile(
             "Landing acceleration must be finite and positive"
         }
 
-        val finalDescentDistanceMeters = minOf(flareHeightMeters, descentDistanceMeters)
-        val fastDescentDistanceMeters = descentDistanceMeters - finalDescentDistanceMeters
-        flareAltitudeAboveOriginMeters =
-            groundAltitudeAboveOriginMeters + finalDescentDistanceMeters
-        fastDescentProfile = SymmetricMotionProfile(
-            distanceMeters = fastDescentDistanceMeters,
-            maximumSpeedMetersPerSecond = descentRateMetersPerSecond,
-            maximumAccelerationMetersPerSecondSquared =
-                maximumAccelerationMetersPerSecondSquared,
-        )
-        finalDescentProfile = SymmetricMotionProfile(
-            distanceMeters = finalDescentDistanceMeters,
-            maximumSpeedMetersPerSecond = finalDescentRateMetersPerSecond,
-            maximumAccelerationMetersPerSecondSquared =
-                maximumAccelerationMetersPerSecondSquared,
-        )
-        durationSeconds = fastDescentProfile.durationSeconds + finalDescentProfile.durationSeconds
-        require(
-            flareAltitudeAboveOriginMeters.isFinite() &&
-                durationSeconds.isFinite(),
-        ) {
-            "Landing-profile parameters must produce finite derived values"
-        }
+        accelerationDurationSeconds =
+            maximumDescentRateMetersPerSecond / maximumAccelerationMetersPerSecondSquared
+        require(accelerationDurationSeconds.isFinite())
     }
 
-    /** Samples commanded altitude and altitude rate at a finite, non-negative elapsed time. */
-    fun sample(elapsedSeconds: Double): LandingDescentSample {
+    /** Samples the ramp without inventing an absolute landing-surface altitude. */
+    fun sample(elapsedSeconds: Double): LandingApproachSample {
         require(elapsedSeconds.isFinite() && elapsedSeconds >= 0.0) {
             "Elapsed time must be finite and non-negative"
         }
-        if (elapsedSeconds >= durationSeconds) {
-            return LandingDescentSample(
-                altitudeAboveOriginMeters = groundAltitudeAboveOriginMeters,
-                verticalVelocityMetersPerSecond = 0.0,
-                complete = true,
-            )
-        }
-
-        return if (elapsedSeconds < fastDescentProfile.durationSeconds) {
-            val fast = fastDescentProfile.sample(elapsedSeconds)
-            LandingDescentSample(
-                altitudeAboveOriginMeters =
-                    (initialAltitudeAboveOriginMeters - fast.positionMeters)
-                        .coerceAtLeast(flareAltitudeAboveOriginMeters),
-                verticalVelocityMetersPerSecond = -fast.velocityMetersPerSecond,
-                complete = false,
-            )
+        val descentRate: Double
+        val descentDistance: Double
+        if (elapsedSeconds < accelerationDurationSeconds) {
+            descentRate = maximumAccelerationMetersPerSecondSquared * elapsedSeconds
+            descentDistance = 0.5 * maximumAccelerationMetersPerSecondSquared *
+                elapsedSeconds * elapsedSeconds
         } else {
-            val finalElapsedSeconds = elapsedSeconds - fastDescentProfile.durationSeconds
-            val final = finalDescentProfile.sample(finalElapsedSeconds)
-            LandingDescentSample(
-                altitudeAboveOriginMeters =
-                    (flareAltitudeAboveOriginMeters - final.positionMeters)
-                        .coerceAtLeast(groundAltitudeAboveOriginMeters),
-                verticalVelocityMetersPerSecond = -final.velocityMetersPerSecond,
-                complete = final.complete,
-            )
+            descentRate = maximumDescentRateMetersPerSecond
+            descentDistance =
+                0.5 * maximumDescentRateMetersPerSecond * accelerationDurationSeconds +
+                maximumDescentRateMetersPerSecond *
+                (elapsedSeconds - accelerationDurationSeconds)
         }
+        val altitude = initialAltitudeAboveOriginMeters - descentDistance
+        require(altitude.isFinite()) { "Landing approach sample overflowed" }
+        return LandingApproachSample(
+            altitudeAboveOriginMeters = altitude,
+            descentRateMetersPerSecond = descentRate,
+        )
     }
 }

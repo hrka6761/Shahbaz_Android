@@ -2,6 +2,9 @@
 
 The shared Compose visual foundation for Shahbaz. It owns the application theme and reusable design tokens without depending on an app or feature module.
 
+See the [project overview](../../README.md) for where these visuals appear in mission setup and the
+flight dashboard.
+
 ## Responsibilities
 
 - Define light and dark Material 3 color schemes.
@@ -38,9 +41,13 @@ Prefer consuming colors and typography through `MaterialTheme`; use raw tokens o
 ```mermaid
 graph LR
   app[":app"]
+  map[":feature:map:impl"]
+  dashboard[":feature:dashboard:impl"]
   designsystem[":core:designsystem"]
 
   app -.->|implementation| designsystem
+  map -.->|implementation| designsystem
+  dashboard -.->|implementation| designsystem
 ```
 
 The module has no project dependencies. It exposes the Compose BOM, Material 3, and Compose graphics as `api` dependencies because their types appear in its public Compose surface.
@@ -63,7 +70,9 @@ The app currently keeps dynamic color disabled by default so the Shahbaz palette
 
 ## Resource ownership
 
-All current design tokens are Kotlin declarations; this module owns no XML resources. The platform launch theme and launcher assets remain in `:app`. Feature strings and map-specific visuals remain in `:feature:map:impl`.
+All current design tokens are Kotlin declarations; this module owns no XML resources. The platform
+launch theme and launcher assets remain in `:app`. Feature strings, layouts, and feature-specific
+map presentation remain in their respective implementation modules.
 
 ## Test and build
 

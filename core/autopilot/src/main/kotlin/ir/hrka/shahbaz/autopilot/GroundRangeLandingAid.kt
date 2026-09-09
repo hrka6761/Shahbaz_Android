@@ -12,50 +12,59 @@ internal enum class GroundRangeRejection {
     STALE_OR_FUTURE,
     LOW_QUALITY,
     EXCESSIVE_TILT,
+    OUTSIDE_CONTROL_RANGE,
     TIMESTAMP_REGRESSION,
     DISCONTINUITY,
-    BAROMETER_DISAGREEMENT,
 }
 
 /** One deterministic decision from the landing-range handover state machine. */
 internal data class GroundRangeLandingDecision(
     val state: LandingRangeAidState,
     val verticalDistanceMeters: Double? = null,
+    val verticalVelocityMetersPerSecond: Double? = null,
     val targetVerticalDistanceMeters: Double? = null,
-    val controllerAltitudeTargetMeters: Double? = null,
     val descentFeedForwardMetersPerSecond: Double = 0.0,
     val rejection: GroundRangeRejection? = null,
     val lossGraceExpired: Boolean = false,
 ) {
+    /** True whenever current range, rather than pressure altitude, must own vertical position. */
+    val controlsGroundRelativeHeight: Boolean
+        get() = (state == LandingRangeAidState.ACQUIRING ||
+            state == LandingRangeAidState.ACTIVE) &&
+            verticalDistanceMeters != null && targetVerticalDistanceMeters != null
+
     val controlsFinalDescent: Boolean
         get() = state == LandingRangeAidState.ACTIVE &&
-            controllerAltitudeTargetMeters != null
+            targetVerticalDistanceMeters != null
 }
 
 /**
- * Conservative, allocation-free barometer-to-VL53L0X landing handover.
+ * Conservative, allocation-free handover to range-only terminal height control.
  *
- * The rangefinder never changes the estimator's reference. Once accepted, its AGL error is
- * translated into the controller's existing altitude coordinate:
- * `barometer altitude + (target AGL - measured AGL)`. Missing or rejected data close to the
- * surface produces a level altitude hold, never an unchecked fallback descent.
+ * The first valid observation at or below the engagement ceiling immediately arrests the normal
+ * descent while multiple distinct observations are acquired. Once active, the handover latches
+ * through touchdown: pressure altitude can no longer become the landing-height reference.
  */
 internal class GroundRangeLandingAid(
     private val config: AutopilotConfig,
 ) {
     private var active = false
+    private var groundProximityLatched = false
     private var consecutiveAcceptedSamples = 0
     private var lastAcceptedObservedAtNanos: Long? = null
     private var lastAcceptedVerticalDistanceMeters: Double? = null
+    private var lastVerticalVelocityMetersPerSecond: Double? = null
     private var targetVerticalDistanceMeters: Double? = null
     private var targetObservedAtNanos: Long? = null
     private var targetClockNeedsRebase = false
 
     fun reset() {
         active = false
+        groundProximityLatched = false
         consecutiveAcceptedSamples = 0
         lastAcceptedObservedAtNanos = null
         lastAcceptedVerticalDistanceMeters = null
+        lastVerticalVelocityMetersPerSecond = null
         targetVerticalDistanceMeters = null
         targetObservedAtNanos = null
         targetClockNeedsRebase = false
@@ -64,33 +73,21 @@ internal class GroundRangeLandingAid(
     fun update(
         nowNanos: Long,
         observation: AutopilotGroundRangeObservation?,
-        estimatedAltitudeAboveOriginMeters: Double?,
-        landingGroundAltitudeAboveOriginMeters: Double,
         attitudeBodyToNed: Quaterniond,
         maximumTrajectoryLeadMeters: Double,
     ): GroundRangeLandingDecision {
         require(nowNanos >= 0L)
-        require(
-            estimatedAltitudeAboveOriginMeters == null ||
-                estimatedAltitudeAboveOriginMeters.isFinite(),
-        )
-        require(landingGroundAltitudeAboveOriginMeters.isFinite())
         require(maximumTrajectoryLeadMeters.isFinite() && maximumTrajectoryLeadMeters > 0.0)
 
-        val estimatedAgl = estimatedAltitudeAboveOriginMeters?.minus(
-            landingGroundAltitudeAboveOriginMeters,
-        )
         val validation = validateObservation(
             nowNanos = nowNanos,
             observation = observation,
-            estimatedAglMeters = estimatedAgl,
             attitudeBodyToNed = attitudeBodyToNed,
         )
         if (validation.rejection != null) {
             expireAcquisitionIfNeeded(nowNanos)
             return unavailableDecision(
                 nowNanos = nowNanos,
-                estimatedAglMeters = estimatedAgl,
                 rejection = validation.rejection,
             )
         }
@@ -101,6 +98,17 @@ internal class GroundRangeLandingAid(
         val isNewSample = priorObservedAt == null || observedAt > priorObservedAt
 
         if (isNewSample) {
+            val priorDistance = lastAcceptedVerticalDistanceMeters
+            val sampleVelocity = if (priorObservedAt != null && priorDistance != null) {
+                val elapsedSeconds = (observedAt - priorObservedAt) / NANOS_PER_SECOND
+                if (elapsedSeconds > 0.0) {
+                    (verticalDistance - priorDistance) / elapsedSeconds
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
             val continuous = priorObservedAt != null &&
                 observedAt - priorObservedAt <=
                 millisToNanos(config.groundRangeMaximumSampleGapMillis)
@@ -111,16 +119,16 @@ internal class GroundRangeLandingAid(
             }
             lastAcceptedObservedAtNanos = observedAt
             lastAcceptedVerticalDistanceMeters = verticalDistance
+            if (sampleVelocity != null) lastVerticalVelocityMetersPerSecond = sampleVelocity
         }
 
-        if (active && verticalDistance > config.groundRangeReleaseHeightMeters) {
-            reset()
+        if (!groundProximityLatched && verticalDistance > config.groundRangeEngageHeightMeters) {
             return GroundRangeLandingDecision(LandingRangeAidState.INACTIVE)
         }
+        groundProximityLatched = true
 
         if (!active) {
             if (
-                verticalDistance <= config.groundRangeEngageHeightMeters &&
                 consecutiveAcceptedSamples >= config.groundRangeRequiredConsecutiveSamples
             ) {
                 active = true
@@ -128,12 +136,10 @@ internal class GroundRangeLandingAid(
                 targetObservedAtNanos = observedAt
             } else {
                 return GroundRangeLandingDecision(
-                    state = if (requiresGroundRange(estimatedAgl, verticalDistance)) {
-                        LandingRangeAidState.ACQUIRING
-                    } else {
-                        LandingRangeAidState.INACTIVE
-                    },
+                    state = LandingRangeAidState.ACQUIRING,
                     verticalDistanceMeters = verticalDistance,
+                    verticalVelocityMetersPerSecond = lastVerticalVelocityMetersPerSecond,
+                    targetVerticalDistanceMeters = verticalDistance,
                 )
             }
         }
@@ -148,26 +154,27 @@ internal class GroundRangeLandingAid(
             0.0
         }
         val scheduledTarget = (previousTarget -
-            config.finalDescentRateMetersPerSecond * elapsedSeconds).coerceAtLeast(0.0)
+            config.finalDescentRateMetersPerSecond * elapsedSeconds).coerceAtLeast(
+            config.touchdownGroundRangeMeters,
+        )
         val leadLimitedTarget = max(
             scheduledTarget,
             verticalDistance - maximumTrajectoryLeadMeters,
-        )
+        ).coerceAtLeast(config.touchdownGroundRangeMeters)
         if (isNewSample) {
             targetVerticalDistanceMeters = leadLimitedTarget
             targetObservedAtNanos = observedAt
             targetClockNeedsRebase = false
         }
         val targetDistance = requireNotNull(targetVerticalDistanceMeters)
-        val altitudeTarget = estimatedAltitudeAboveOriginMeters?.plus(
-            targetDistance - verticalDistance,
-        )
         return GroundRangeLandingDecision(
             state = LandingRangeAidState.ACTIVE,
             verticalDistanceMeters = verticalDistance,
+            verticalVelocityMetersPerSecond = lastVerticalVelocityMetersPerSecond,
             targetVerticalDistanceMeters = targetDistance,
-            controllerAltitudeTargetMeters = altitudeTarget,
-            descentFeedForwardMetersPerSecond = if (targetDistance > 0.0) {
+            descentFeedForwardMetersPerSecond = if (
+                targetDistance > config.touchdownGroundRangeMeters
+            ) {
                 config.finalDescentRateMetersPerSecond
             } else {
                 0.0
@@ -178,7 +185,6 @@ internal class GroundRangeLandingAid(
     private fun validateObservation(
         nowNanos: Long,
         observation: AutopilotGroundRangeObservation?,
-        estimatedAglMeters: Double?,
         attitudeBodyToNed: Quaterniond,
     ): ObservationValidation {
         if (observation == null) return ObservationValidation(GroundRangeRejection.MISSING)
@@ -191,6 +197,9 @@ internal class GroundRangeLandingAid(
         }
         if (observation.signalQualityPercent < config.groundRangeMinimumQualityPercent) {
             return ObservationValidation(GroundRangeRejection.LOW_QUALITY)
+        }
+        if (observation.distanceMeters > config.groundRangeEngageHeightMeters) {
+            return ObservationValidation(GroundRangeRejection.OUTSIDE_CONTROL_RANGE)
         }
 
         val bodyDownInNed = attitudeBodyToNed.normalized().rotate(Vector3d(0.0, 0.0, 1.0))
@@ -232,13 +241,6 @@ internal class GroundRangeLandingAid(
                 return ObservationValidation(GroundRangeRejection.DISCONTINUITY)
             }
         }
-        if (
-            estimatedAglMeters != null &&
-            abs(estimatedAglMeters - verticalDistance) >
-            config.groundRangeMaximumBarometerDisagreementMeters
-        ) {
-            return ObservationValidation(GroundRangeRejection.BAROMETER_DISAGREEMENT)
-        }
         return ObservationValidation(verticalDistanceMeters = verticalDistance)
     }
 
@@ -255,15 +257,12 @@ internal class GroundRangeLandingAid(
 
     private fun unavailableDecision(
         nowNanos: Long,
-        estimatedAglMeters: Double?,
         rejection: GroundRangeRejection,
     ): GroundRangeLandingDecision {
         // Freeze trajectory time as soon as active ranging is lost. The first recovered sample
         // rebases this clock instead of converting the invalid interval into a downward catch-up.
         if (active) targetClockNeedsRebase = true
-        val holdRequired = active ||
-            estimatedAglMeters == null ||
-            estimatedAglMeters <= config.groundRangeReleaseHeightMeters
+        val holdRequired = groundProximityLatched
         return GroundRangeLandingDecision(
             state = if (holdRequired) {
                 LandingRangeAidState.HOLDING_FOR_VALID_RANGE
@@ -271,21 +270,16 @@ internal class GroundRangeLandingAid(
                 LandingRangeAidState.INACTIVE
             },
             rejection = rejection,
-            lossGraceExpired = if (!active) {
-                holdRequired
-            } else {
+            lossGraceExpired = if (holdRequired) {
                 lastAcceptedObservedAtNanos?.let { lastAccepted ->
                     nowNanos >= lastAccepted &&
                         nowNanos - lastAccepted > millisToNanos(config.groundRangeLossGraceMillis)
-                } != false
+                } ?: true
+            } else {
+                false
             },
         )
     }
-
-    private fun requiresGroundRange(estimatedAgl: Double?, measuredAgl: Double): Boolean =
-        measuredAgl <= config.groundRangeEngageHeightMeters ||
-            estimatedAgl == null ||
-            estimatedAgl <= config.groundRangeReleaseHeightMeters
 
     private data class ObservationValidation(
         val rejection: GroundRangeRejection? = null,

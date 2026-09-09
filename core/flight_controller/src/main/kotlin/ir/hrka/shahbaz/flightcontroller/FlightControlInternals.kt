@@ -8,7 +8,14 @@ import kotlin.math.pow
 import kotlin.math.sqrt
 
 /** Feedback-cascade family used only to reset state across incompatible target transitions. */
-internal enum class ControlKind { RATE, ATTITUDE, ALTITUDE, POSITION, VELOCITY }
+internal enum class ControlKind {
+    RATE,
+    ATTITUDE,
+    ALTITUDE,
+    POSITION,
+    GROUND_RELATIVE_POSITION,
+    VELOCITY,
+}
 
 /** Returns the feedback-cascade family selected by this target. */
 internal fun FlightControlSetpoint.controlKind(): ControlKind = when (this) {
@@ -16,6 +23,7 @@ internal fun FlightControlSetpoint.controlKind(): ControlKind = when (this) {
     is AttitudeControlTarget -> ControlKind.ATTITUDE
     is AltitudeControlTarget -> ControlKind.ALTITUDE
     is PositionControlTarget -> ControlKind.POSITION
+    is GroundRelativePositionControlTarget -> ControlKind.GROUND_RELATIVE_POSITION
     is VelocityControlTarget -> ControlKind.VELOCITY
 }
 
@@ -98,6 +106,13 @@ internal class StateEstimator(
     private var horizontalVelocityNedMetersPerSecond: Vector3d? = null
     private var horizontalVelocityTimestampNanos: Long? = null
 
+    private var latestHeightAboveGroundMeters: Double? = null
+    private var latestGroundRangeTimestampNanos: Long? = null
+    private var previousHeightAboveGroundMeters: Double? = null
+    private var previousGroundRangeTimestampNanos: Long? = null
+    private var groundRelativeVerticalVelocityMetersPerSecond: Double? = null
+    private var groundRelativeVerticalVelocityTimestampNanos: Long? = null
+
     /** Clears attitude, local origin, and differentiated velocity state. */
     fun reset() {
         attitudeBodyToNed = Quaterniond.IDENTITY
@@ -119,6 +134,12 @@ internal class StateEstimator(
         previousLocationTimestampNanos = null
         horizontalVelocityNedMetersPerSecond = null
         horizontalVelocityTimestampNanos = null
+        latestHeightAboveGroundMeters = null
+        latestGroundRangeTimestampNanos = null
+        previousHeightAboveGroundMeters = null
+        previousGroundRangeTimestampNanos = null
+        groundRelativeVerticalVelocityMetersPerSecond = null
+        groundRelativeVerticalVelocityTimestampNanos = null
     }
 
     /** Updates all observable states from fresh samples in [input]. */
@@ -126,6 +147,7 @@ internal class StateEstimator(
         updateAttitude(input)
         updateAltitude(input)
         updateHorizontalPosition(input)
+        updateGroundRange(input)
 
         val fullPosition = if (
             latestHorizontalPositionNedMeters != null && latestAltitudeAboveOriginMeters != null
@@ -177,14 +199,24 @@ internal class StateEstimator(
             angularVelocityBodyRadPerSecond = gyro?.value,
             localPositionNedMeters = fullPosition,
             localVelocityNedMetersPerSecond = fullVelocity,
+            horizontalPositionNedMeters = latestHorizontalPositionNedMeters,
+            horizontalVelocityNedMetersPerSecond = horizontalVelocityNedMetersPerSecond,
             altitudeAboveOriginMeters = latestAltitudeAboveOriginMeters,
             verticalVelocityMetersPerSecond = verticalVelocityMetersPerSecond,
+            heightAboveGroundMeters = latestHeightAboveGroundMeters,
+            groundRelativeVerticalVelocityMetersPerSecond =
+                groundRelativeVerticalVelocityMetersPerSecond,
             attitudeObservedAtNanos = attitudeObservedAtNanos,
             angularVelocityObservedAtNanos = gyro?.timestampNanos,
             altitudeObservedAtNanos = latestAltitudeTimestampNanos,
             verticalVelocityObservedAtNanos = verticalVelocityTimestampNanos,
             positionObservedAtNanos = positionTimestamp,
             velocityObservedAtNanos = velocityTimestamp,
+            horizontalPositionObservedAtNanos = latestLocationTimestampNanos,
+            horizontalVelocityObservedAtNanos = horizontalVelocityTimestampNanos,
+            groundRangeObservedAtNanos = latestGroundRangeTimestampNanos,
+            groundRelativeVerticalVelocityObservedAtNanos =
+                groundRelativeVerticalVelocityTimestampNanos,
         )
     }
 
@@ -351,6 +383,59 @@ internal class StateEstimator(
         latestLocationTimestampNanos = location.timestampNanos
     }
 
+    /**
+     * Projects each new downward slant range onto NED-down and differentiates only range samples.
+     * Pressure altitude is deliberately absent from this path.
+     */
+    private fun updateGroundRange(input: FlightControllerInput) {
+        val observation = input.external.downwardRangeMeters.freshAt(
+            input.timestampNanos,
+            config.groundRangeSensorMaxAgeMillis,
+        ) ?: return
+        val latestTimestamp = latestGroundRangeTimestampNanos
+        if (latestTimestamp != null && observation.timestampNanos <= latestTimestamp) return
+
+        val bodyDownInNed = attitudeBodyToNed.rotate(Vector3d(0.0, 0.0, 1.0))
+        val verticalProjection = bodyDownInNed.z
+        if (verticalProjection < cos(config.groundRangeMaximumTiltRadians)) return
+        val height = observation.value * verticalProjection
+        if (!height.isFinite() || height <= 0.0) return
+
+        val priorHeight = previousHeightAboveGroundMeters
+        val priorTimestamp = previousGroundRangeTimestampNanos
+        val maximumGapNanos = if (
+            config.groundRangeSensorMaxAgeMillis > Long.MAX_VALUE / 1_000_000L
+        ) {
+            Long.MAX_VALUE
+        } else {
+            config.groundRangeSensorMaxAgeMillis * 1_000_000L
+        }
+        val continuous = priorTimestamp != null &&
+            observation.timestampNanos - priorTimestamp <= maximumGapNanos
+        if (!continuous) {
+            groundRelativeVerticalVelocityMetersPerSecond = null
+            groundRelativeVerticalVelocityTimestampNanos = null
+        }
+        if (
+            continuous && priorHeight != null && priorTimestamp != null &&
+            observation.timestampNanos > priorTimestamp
+        ) {
+            val dt = (observation.timestampNanos - priorTimestamp) / 1_000_000_000.0
+            if (dt > 0.0) {
+                val measured = (height - priorHeight) / dt
+                groundRelativeVerticalVelocityMetersPerSecond =
+                    groundRelativeVerticalVelocityMetersPerSecond
+                        ?.let { it * 0.70 + measured * 0.30 }
+                        ?: measured
+                groundRelativeVerticalVelocityTimestampNanos = observation.timestampNanos
+            }
+        }
+        previousHeightAboveGroundMeters = height
+        previousGroundRangeTimestampNanos = observation.timestampNanos
+        latestHeightAboveGroundMeters = height
+        latestGroundRangeTimestampNanos = observation.timestampNanos
+    }
+
     /** Converts WGS-84 fixes to local horizontal NED meters for short distances. */
     private fun localHorizontalNedFromOrigin(origin: GeoPoint, location: GeoPoint): Vector3d {
         val earthRadiusMeters = 6_378_137.0
@@ -405,6 +490,52 @@ internal class PositionController(
         return velocityToAttitudeTarget(
             velocitySetpoint = velocitySetpoint,
             measuredVelocity = velocity,
+            yawNedRadians = setpoint.yawNedRadians,
+            yawRateFeedForwardRadPerSecond = setpoint.yawRateFeedForwardRadPerSecond,
+            estimate = estimate,
+            dtSeconds = dtSeconds,
+            positionError = positionError,
+            allowIntegral = allowIntegral,
+        )
+    }
+
+    /**
+     * Holds horizontal position while closing the vertical loops exclusively from ground range.
+     */
+    fun updateGroundRelative(
+        setpoint: GroundRelativePositionControlTarget,
+        estimate: VehicleStateEstimate,
+        dtSeconds: Double,
+        allowIntegral: Boolean = true,
+    ): PositionControllerResult {
+        val horizontalPosition = requireNotNull(estimate.horizontalPositionNedMeters)
+        val horizontalVelocity = requireNotNull(estimate.horizontalVelocityNedMetersPerSecond)
+        val heightAboveGround = requireNotNull(estimate.heightAboveGroundMeters)
+        // The first accepted range can arrest descent immediately. Until a second distinct sample
+        // yields a range-derived rate, zero is the conservative damping observation; pressure
+        // velocity is never substituted.
+        val heightRate = estimate.groundRelativeVerticalVelocityMetersPerSecond ?: 0.0
+        val heightError = setpoint.heightAboveGroundMeters - heightAboveGround
+        val positionError = Vector3d(
+            setpoint.horizontalPositionNedMeters.x - horizontalPosition.x,
+            setpoint.horizontalPositionNedMeters.y - horizontalPosition.y,
+            -heightError,
+        )
+        val velocitySetpoint = constrainVelocitySetpoint(
+            Vector3d(
+                positionError.x * config.positionGains.x,
+                positionError.y * config.positionGains.y,
+                setpoint.descentRateFeedForwardMetersPerSecond +
+                    positionError.z * config.positionGains.z,
+            ),
+        )
+        return velocityToAttitudeTarget(
+            velocitySetpoint = velocitySetpoint,
+            measuredVelocity = Vector3d(
+                horizontalVelocity.x,
+                horizontalVelocity.y,
+                -heightRate,
+            ),
             yawNedRadians = setpoint.yawNedRadians,
             yawRateFeedForwardRadPerSecond = setpoint.yawRateFeedForwardRadPerSecond,
             estimate = estimate,

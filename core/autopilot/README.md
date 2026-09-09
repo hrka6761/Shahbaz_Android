@@ -6,7 +6,8 @@
 2. complete fail-closed preflight checks;
 3. arm and climb vertically above the takeoff point;
 4. fly the direct local-NED route at the configured cruise altitude;
-5. descend at the destination using a two-rate landing profile;
+5. make a bounded pressure/local-altitude approach at the destination, then hand terminal vertical
+   control to the downward rangefinder at or below 2 m;
 6. require sustained, independent touchdown evidence; and
 7. disarm and report completion.
 
@@ -23,18 +24,40 @@ the four-rangefinder profile remains disabled until its XSHUT wiring evidence is
 no production landing detector or safety-status providers are integrated. Those missing
 prerequisites keep arming blocked. Do not bypass them to make a physical aircraft fly.
 
+Read the [project overview](../../README.md) for the full Android-to-board data flow and the
+[flight-readiness matrix](../../docs/PX4_COMPATIBILITY_MATRIX.md) for evidence still required.
+
+## Source structure and dependency boundary
+
+| Path | Main declarations | Role |
+| --- | --- | --- |
+| `src/main/kotlin/ir/hrka/shahbaz/autopilot/AutopilotModels.kt` | `Autopilot`, `AutopilotModule`, requests/phases, inputs, observations, safety status, config, issues, snapshots, and output | Public synchronous policy contract and validated configuration. |
+| `PointToPointAutopilot.kt` | `PointToPointAutopilot` and route helpers | Deterministic mission state machine, preflight/in-flight containment, command sequencing, local-NED route conversion, touchdown, and phase transitions. |
+| `MotionProfile.kt` | `SymmetricMotionProfile`, `LandingApproachDescentProfile` | Acceleration/speed-bounded takeoff, cruise, return, and approach trajectories. |
+| `GroundRangeLandingAid.kt` | `GroundRangeLandingAid`, `GroundRangeLandingDecision` | Freshness/quality/tilt/continuity/rate validation, terminal handover, range-loss hold, and range-only descent target progression. |
+| `src/test/.../PointToPointAutopilotTest.kt` | Mission-policy tests | Static/live preflight, phases, targets, settling, timeout, abort/return, touchdown, failsafe, and emergency cases. |
+| `src/test/.../MotionProfileTest.kt` | Profile tests | Triangular/trapezoidal and landing-approach boundary behavior. |
+| `src/test/.../GroundRangeLandingAidTest.kt` | Landing-aid tests | Acquisition, consecutive samples, handover, rejection, loss, and recovery behavior. |
+
+All public Kotlin declarations use package `ir.hrka.shahbaz.autopilot`. The module exposes
+`:core:flight_contracts`, `:core:model`, and coroutines with `api`; it uses `:core:domain` only as an
+implementation detail for geodesy. It must not depend on `:core:flight_controller`,
+`:core:hardware_connection`, a feature, or `:app`. The root `verifyFlightModuleIndependence` task
+guards the sibling flight-implementation edges.
+
 ## Mission information
 
 The guided setup records:
 
 - a precise live takeoff origin (captured automatically, not typed by the user);
 - the destination coordinate;
-- cruise altitude above the takeoff surface; and
-- destination ground elevation relative to the takeoff surface (`0` means level endpoints).
+- cruise altitude above the takeoff surface.
 
-The last value is necessary because a 2D destination cannot tell the autopilot what barometric
-altitude represents its landing surface. A trusted terrain service or downward range sensor should
-eventually supply it automatically; manual entry is only a fallback and is not touchdown evidence.
+The user does **not** enter the height difference between the origin and destination. A person
+cannot reliably infer it from a 2D map, and pressure altitude does not reliably describe the last
+two metres above an unknown landing surface. The downward rangefinder supplies that live
+ground-relative measurement during landing. The configured cruise altitude remains height above
+the takeoff surface, not MSL altitude or a claimed terrain-clearance guarantee.
 
 Speed limits, climb/descent rates, target tolerances, command lifetime, timeouts, route corridor,
 and return policy are aircraft policy in `AutopilotConfig`, not routine user questions. The caller
@@ -59,9 +82,11 @@ the mission. Takeoff, cruise, return-climb, and return legs use rest-to-rest tri
 trapezoidal profiles with configured acceleration and speed limits, velocity feed-forward, and
 smooth acceleration/deceleration. A trajectory setpoint may lead the measured aircraft by no more
 than `maximumTrajectoryLeadMeters`; if feedback shows the aircraft falling behind, feed-forward is
-suppressed until it catches up. Landing uses a similarly lead-limited, acceleration-bounded,
-two-rate vertical schedule: it descends up to `landingDescentRateMetersPerSecond`, settles into the
-flare segment, then descends up to `finalDescentRateMetersPerSecond` before stopping at ground.
+suppressed until it catches up. Landing begins with a similarly lead-limited,
+acceleration-bounded approach descent, using local/pressure altitude only while the downward sensor
+has not yet established the terminal zone. Once range handover occurs, a separate ground-relative
+target is reduced no faster than `finalDescentRateMetersPerSecond` toward the calibrated landed
+sensor clearance.
 
 These targets are followed by the flight controller's closed position, velocity, attitude, and
 rate loops, so bounded wind disturbance is corrected from measured state instead of by open-loop
@@ -71,34 +96,57 @@ an airborne mission to a controlled landing at its current horizontal position; 
 a climb while already landing. Controller failure remains a terminal failure.
 
 Disarming requires a fresh `ON_GROUND` observation that occurred after an observed airborne state,
-bounded position/altitude/velocity, and sustained confirmation time. Mission completion then waits
-for a newer, fresh board status confirming `actuatorArmed=false`; emitting a host-side Disarm action
-is not completion. Barometric altitude reaching the planned ground elevation is deliberately
-insufficient.
+accepted downward-range proximity, bounded horizontal position/speed, a range-derived safe
+vertical speed, and sustained confirmation time. Mission completion then waits for a newer, fresh
+board status confirming `actuatorArmed=false`; emitting a host-side Disarm action is not
+completion. Pressure altitude is deliberately not touchdown evidence.
 
 ### Downward-range landing aid
 
-Only the VL53L0X channel explicitly identified as `GROUND` is eligible for landing control. At or
-below the default 2 m handover height, the policy requires three distinct advancing samples and
-checks freshness, reported quality, vehicle tilt, timestamp order, continuity, physically plausible
-vertical rate, and agreement with the barometric estimate. An accepted slant range is projected
-onto the local vertical before use. The resulting AGL error is translated into the controller's
-existing altitude reference; it does not silently redefine that reference.
+Only the VL53L0X channel explicitly identified as `GROUND` is eligible for landing control. The
+2 m value is a switching ceiling, not a promise that this optical sensor will acquire every surface
+at exactly 2.000 m. The policy switches on the first qualifying fresh reading whose vertically
+projected distance is `<= 2 m`; it never waits for floating-point equality. Acquisition arrests the
+descent target at the observed clearance. Three distinct, advancing, closely spaced accepted
+samples are then required before final descent starts. Validation covers sample age, the board's
+binary control-eligibility indication, vehicle tilt, timestamp order, continuity/jumps, and
+physically plausible range-derived vertical rate. It deliberately does not compare range with the
+barometric estimate.
 
-Once final range-guided descent is active, a missing or rejected observation near the surface
-commands an altitude hold rather than a blind barometric fallback. Range at or below the default
-0.5 m threshold is still only proximity evidence: sustained fresh `ON_GROUND` evidence, low
-horizontal/vertical speed, bounded position and altitude, and prior airborne observation remain
-necessary before disarm. The up, front-left, and front-right channels are dashboard telemetry only
-and currently provide no obstacle-avoidance behavior.
+The handover is latched through touchdown. `GroundRelativePositionControlTarget` keeps horizontal
+control in the local NED frame but expresses vertical target and feedback as height above the
+landing surface. Its vertical feedback and vertical-speed estimate come from the downward sensor,
+not pressure altitude. If the sensor becomes non-operational or an observation is missing, stale,
+out of order, implausible, or otherwise rejected, the landing state reports
+`HOLDING_FOR_VALID_RANGE` and stops advancing the descent; it does not continue a blind barometric
+landing.
+
+The default target floor is `touchdownGroundRangeMeters = 0.15 m`. This is not universal and must
+be calibrated to the physical distance from the sensor face to the landing surface when the landing
+gear is carrying the aircraft; commanding zero would be geometrically wrong and may be outside the
+sensor's valid range. Range at or below the separate default 0.5 m proximity limit is still only
+one touchdown condition: sustained fresh `ON_GROUND` evidence, low horizontal and range-derived
+vertical speed, bounded horizontal position, and prior airborne observation remain necessary
+before disarm. The up, front-left, and front-right channels are dashboard telemetry only and
+currently provide no obstacle-avoidance behavior.
+
+ST describes VL53L0X as ranging **up to** 2 m under favorable conditions, not as a guaranteed 2 m
+landing detector. The datasheet's representative minimum/typical ranges vary substantially with
+target reflectance and ambient light, including much shorter outdoor ranges. Field of view,
+sunlight, dark or angled surfaces, cover windows, dust, rotor vibration, and mounting geometry all
+require physical validation. See the [VL53L0X datasheet][st-datasheet], [API manual][st-api],
+[multi-device application note][st-an4846], and [cover-window guidance][st-cover-window]. If the
+required landing surface cannot be acquired with enough stopping margin, the aircraft must hold or
+abort under a reviewed policy; software must not manufacture a pressure-based terminal height.
 
 An ordinary airborne abort returns to the known origin: climb in place to cruise altitude, fly home,
 land, then disarm. A preflight abort cancels immediately, while an unarmed arming abort performs the
 confirmed disarm path. Energy exhaustion, excessive wind, or loss of the aggregate safety feed
 selects land-in-place instead of a return climb. Airborne mission/phase timeouts are one-shot
-containment events: outbound phases return, return phases land in place, and a landing timeout keeps
-descending until independently confirmed touchdown. `EMERGENCY_STOP` is a separate explicit,
-latched path. Low-level controller failsafe is never disguised as a successful abort.
+containment events: outbound phases return and return phases commit to land in place. A landing
+timeout cannot bypass the ground-range gate or independently confirmed touchdown.
+`EMERGENCY_STOP` is a separate explicit, latched path. Low-level controller failsafe is never
+disguised as a successful abort.
 
 ## Use
 
@@ -113,6 +161,7 @@ val decision = autopilot.step(
         navigationFix = navigationFix,
         landingObservation = landingDetectorObservation,
         groundRange = downwardRangeObservation,
+        groundRangeSensorOperational = downwardRangeLifecycle == RangefinderLifecycle.LIVE,
         safetyStatus = safetyStatus,
     ),
     request = if (startPressed) AutopilotRequest.START else AutopilotRequest.NONE,
@@ -149,10 +198,12 @@ preflight rejects a reference that does not match the saved origin.
 After static mission policy accepts Start, the mission remains in `PREFLIGHT` until all of these are
 current and valid:
 
-- the plan passes distance, altitude, endpoint-clearance, and destination-elevation policy;
+- the plan passes distance and cruise-altitude policy;
 - a fresh accurate navigation fix is near the saved takeoff origin;
 - the controller's immutable local reference is available and agrees with that origin;
 - the independent landing detector says the aircraft is on the ground;
+- the downward rangefinder lifecycle is operational and its current ground reading is fresh and
+  control-eligible;
 - route/airspace, destination landing zone, energy reserve, and geofence checks pass;
 - measured or forecast wind remains inside the configured flight envelope; and
 - the flight controller reports the current position target can arm.
@@ -165,10 +216,10 @@ During flight the module refreshes every command with a strictly increasing sequ
 deadline, supervises the direct-route corridor and safety status, enforces phase/mission timeouts,
 and contains policy failures without requesting airborne disarm. Route/LZ/geofence failures select
 return-to-origin when viable; inadequate energy, excessive wind, stale/unavailable aggregate safety,
-or a fault during return selects land-in-place. With no terrain model, land-in-place uses the higher
-known endpoint elevation as a conservative floor and therefore cannot replace an AGL/terrain source.
-Controller failsafe, unexpected in-flight disarm, or timestamp regression remains an explicit
-terminal failure.
+or a fault during return selects land-in-place. Neither an ordinary destination landing nor
+land-in-place infers the landing surface from endpoint pressure altitude: final vertical control
+still requires accepted downward range. Controller failsafe, unexpected in-flight disarm, or
+timestamp regression remains an explicit terminal failure.
 
 ## Runtime boundary and remaining blockers
 
@@ -204,3 +255,8 @@ Tests cover mission validation, preflight interlocks, phase settling, sequencing
 abort/return, failsafe/emergency behavior, timestamp rejection, route geometry, and antimeridian
 conversion. `GroundRangeLandingAidTest` additionally covers acquisition, handover, loss handling,
 and rejection boundaries. Physical integration still requires HIL and flight testing.
+
+[st-datasheet]: https://www.st.com/resource/en/datasheet/vl53l0x.pdf
+[st-api]: https://www.st.com/resource/en/user_manual/um2039-world-smallest-timeofflight-ranging-and-gesture-detection-sensor-application-programming-interface-stmicroelectronics.pdf
+[st-an4846]: https://www.st.com/resource/en/application_note/dm00280486-using-multiple-vl53l0x-in-a-single-design-stmicroelectronics.pdf
+[st-cover-window]: https://www.st.com/resource/en/application_note/dm00326504-vl53l0x-ranging-module-cover-window-guidelines-stmicroelectronics.pdf

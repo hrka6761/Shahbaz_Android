@@ -60,6 +60,54 @@ class FlightContractsTest {
     }
 
     @Test
+    fun `ground relative target contains no local altitude and validates every boundary`() {
+        val target = GroundRelativePositionControlTarget(
+            horizontalPositionNedMeters = Vector3d(12.0, -4.0, 0.0),
+            heightAboveGroundMeters = 0.15,
+            descentRateFeedForwardMetersPerSecond = 0.25,
+            yawNedRadians = PI,
+            yawRateFeedForwardRadPerSecond = -0.1,
+        )
+
+        assertEquals(Vector3d(12.0, -4.0, 0.0), target.horizontalPositionNedMeters)
+        assertEquals(0.15, target.heightAboveGroundMeters, 0.0)
+        assertEquals(0.25, target.descentRateFeedForwardMetersPerSecond, 0.0)
+        GroundRelativePositionControlTarget(Vector3d.ZERO, heightAboveGroundMeters = 0.0)
+
+        listOf(-0.01, Double.NaN, Double.POSITIVE_INFINITY).forEach { height ->
+            assertThrows(IllegalArgumentException::class.java) {
+                GroundRelativePositionControlTarget(Vector3d.ZERO, height)
+            }
+        }
+        listOf(-0.01, Double.NaN, Double.POSITIVE_INFINITY).forEach { descentRate ->
+            assertThrows(IllegalArgumentException::class.java) {
+                GroundRelativePositionControlTarget(
+                    horizontalPositionNedMeters = Vector3d.ZERO,
+                    heightAboveGroundMeters = 0.5,
+                    descentRateFeedForwardMetersPerSecond = descentRate,
+                )
+            }
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            GroundRelativePositionControlTarget(Vector3d(0.0, 0.0, 0.01), 0.5)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            GroundRelativePositionControlTarget(
+                Vector3d.ZERO,
+                0.5,
+                yawNedRadians = Double.NaN,
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            GroundRelativePositionControlTarget(
+                Vector3d.ZERO,
+                0.5,
+                yawRateFeedForwardRadPerSecond = Double.NEGATIVE_INFINITY,
+            )
+        }
+    }
+
+    @Test
     fun `feedback health estimate and tracking reject incoherent values`() {
         assertFalse(FlightControllerHealth().canArm)
         assertTrue(FlightControllerHealth(issues = emptyList()).canArm)
@@ -71,6 +119,45 @@ class FlightContractsTest {
         }
         assertThrows(IllegalArgumentException::class.java) {
             VehicleStateEstimate(altitudeObservedAtNanos = -1L)
+        }
+        val groundRelative = VehicleStateEstimate(
+            horizontalPositionNedMeters = Vector3d(1.0, 2.0, 0.0),
+            horizontalVelocityNedMetersPerSecond = Vector3d(0.1, -0.2, 0.0),
+            heightAboveGroundMeters = 0.15,
+            groundRelativeVerticalVelocityMetersPerSecond = -0.05,
+            horizontalPositionObservedAtNanos = 1L,
+            horizontalVelocityObservedAtNanos = 2L,
+            groundRangeObservedAtNanos = 3L,
+            groundRelativeVerticalVelocityObservedAtNanos = 4L,
+        )
+        assertEquals(0.15, groundRelative.heightAboveGroundMeters!!, 0.0)
+        assertThrows(IllegalArgumentException::class.java) {
+            VehicleStateEstimate(
+                horizontalPositionNedMeters = Vector3d(0.0, 0.0, 0.01),
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            VehicleStateEstimate(
+                horizontalVelocityNedMetersPerSecond = Vector3d(0.0, 0.0, -0.01),
+            )
+        }
+        listOf(0.0, -0.01, Double.NaN, Double.POSITIVE_INFINITY).forEach { height ->
+            assertThrows(IllegalArgumentException::class.java) {
+                VehicleStateEstimate(heightAboveGroundMeters = height)
+            }
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            VehicleStateEstimate(
+                groundRelativeVerticalVelocityMetersPerSecond = Double.NaN,
+            )
+        }
+        listOf<() -> Unit>(
+            { VehicleStateEstimate(horizontalPositionObservedAtNanos = -1L) },
+            { VehicleStateEstimate(horizontalVelocityObservedAtNanos = -1L) },
+            { VehicleStateEstimate(groundRangeObservedAtNanos = -1L) },
+            { VehicleStateEstimate(groundRelativeVerticalVelocityObservedAtNanos = -1L) },
+        ).forEach { construct ->
+            assertThrows(IllegalArgumentException::class.java) { construct() }
         }
         assertThrows(IllegalArgumentException::class.java) { ControlTracking(commandSequence = -1L) }
     }

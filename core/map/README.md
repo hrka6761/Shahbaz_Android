@@ -4,6 +4,12 @@ Reusable MapLibre Compose presentation for Shahbaz flight routes. The module is 
 library, not a feature: it has no ViewModel, navigation, location provider, network monitor, USB
 transport, or dashboard dependency.
 
+This module is currently **not consumed** by the application graph. The setup feature owns a richer
+interactive MapLibre map, while the dashboard currently embeds a separate fixed-endpoint map.
+Keeping this module included preserves a candidate reusable boundary, but changes here will not
+alter either current screen until a consumer explicitly adds the dependency. See the
+[project overview](../../README.md).
+
 ## Responsibilities
 
 - Draw a fixed blue origin and red destination joined by a direct two-point route.
@@ -39,17 +45,28 @@ The default style is OpenFreeMap Liberty and can be replaced through `styleUri`.
 owns the `INTERNET` permission required to load a remote style; the host must still determine
 whether the active network is validated and supply `isOnline`.
 
+## Source structure
+
+| Path | Main declarations | Role |
+| --- | --- | --- |
+| `src/main/kotlin/ir/hrka/shahbaz/core/map/FlightRouteMap.kt` | `FlightRouteMap`, `FlightRouteMapState`, `FlightMapLoadState` | Public Compose renderer, route/marker layers, camera initialization, ornaments, and contained load/error UI. |
+| `src/main/kotlin/ir/hrka/shahbaz/core/map/FlightMapGeometry.kt` | `FlightMapBounds` and geometry helpers | Internal route bounds, degenerate-route framing, marker selection, and heading normalization. |
+| `src/main/res/values/strings.xml` | Map status and accessibility copy | Resources owned by this reusable presentation. |
+| `src/main/AndroidManifest.xml` | Internet permission | Manifest contribution required for remote style/tile loading. |
+| `src/test/kotlin/ir/hrka/shahbaz/core/map/FlightMapGeometryTest.kt` | Geometry tests | Local JVM coverage of bounds, marker rules, and headings. |
+
 ## Dependency direction
 
 ```text
-:feature:map:impl ---------\
-                            -> :core:map -> :core:model
-:feature:dashboard:impl ---/
+:core:map --api--> :core:model
+
+Current consumers: none
 ```
 
 The core map module must never depend on a feature or on `:app`. Public route coordinates use
 `GeoCoordinate`, so `:core:model` is an API dependency. MapLibre, Compose, and Material 3 remain
-implementation dependencies.
+implementation dependencies. Do not claim that tests or changes in this module verify the maps
+currently rendered by the setup or dashboard features.
 
 ## Tests
 

@@ -1,6 +1,6 @@
 # `:core:hardware_connection`
 
-A standalone, UI-free Android USB-host library for the production
+A standalone, UI-free Android USB-host library for the companion
 `shahbaz_interface_board`. It discovers only the board's native TinyUSB CDC identity
 (`VID 0x303A`, `PID 0x4001`), owns USB permission and attach/detach handling, performs Shahbaz
 Protocol v2 setup, and publishes typed link and sensor state. It has no dependency on the Shahbaz
@@ -11,6 +11,83 @@ contract.
 The library remains telemetry-only by default. Actuator commands are available only when
 `HardwareConnectionConfig.allowActuatorCommands=true`, the Protocol v2 session is Ready, and the
 board reports an actuator-capable runtime profile.
+
+## Place in the complete Shahbaz system
+
+This module is the only Android boundary to the companion interface-board firmware. It sits below
+the dashboard/runtime composition and above Android's USB APIs:
+
+```text
+DashboardViewModel / FlightMissionRuntime
+        | typed connection state, telemetry, and guarded actuator requests
+        v
+:core:hardware_connection                         (this module)
+        | Android USB Host + Shahbaz Protocol v2 over native CDC-ACM
+        v
+Shahbaz_Interface_Board / ESP32-S3 firmware       (companion repository)
+        | I2C sensor acquisition and optional fail-safe PWM
+        v
+SHT30, MS5611, optional 4 x VL53L0X, optional ESCs/servos
+```
+
+The Android app and feature modules never own a `UsbManager`, endpoint, raw frame, session token,
+or wire sequence. Conversely, this library does not know about coordinates, `FlightPlan`, mission
+phases, route geometry, autopilot policy, stabilization, or Compose. The dashboard-owned
+composition adapter translates typed board observations into flight-controller/autopilot inputs
+and translates neutral controller actions into the guarded methods exposed here.
+
+In the companion board's safe default profile, native USB plus SHT30 temperature/humidity and
+MS5611 pressure/temperature acquisition are the active product path. Firmware support for four
+VL53L0X roles is implemented but disabled by default until the sensor wiring and independent XSHUT
+routes have reviewed evidence. Firmware PWM support for four motors and two servos is also
+implemented but compiled out of the default `null`-actuator profile. Consequently, a normal board
+reports zero active actuator channels, while Android still models optional rangefinder lifecycle
+and actuator capability so an explicitly validated future profile can be represented without a raw
+protocol escape hatch.
+
+Neither the board firmware nor this transport library navigates the aircraft, consumes origin or
+destination coordinates, sequences the mission, or detects buildings. The Up, Front-left, and
+Front-right rangefinders are currently telemetry only; they do not provide obstacle avoidance. The
+Ground role is the sole range input adapted by the dashboard runtime for terminal landing. A chosen
+cruise height is therefore not proof of urban obstacle or terrain clearance.
+
+For a sibling checkout, the firmware overview is available in the
+[Shahbaz Interface Board English README](../../../Shahbaz_Interface_Board/README.en.md), with the
+exact protocol contract in
+[`doc/English/12_USB_PROTOCOL.en.md`](../../../Shahbaz_Interface_Board/doc/English/12_USB_PROTOCOL.en.md).
+
+## Source and test structure
+
+All supported consumer declarations are in `ir.hrka.shahbaz.hardwareconnection`. Everything under
+`internal` is an implementation detail and may change without preserving source compatibility.
+
+| Path | Main classes/functions and responsibility |
+| --- | --- |
+| `src/main/kotlin/ir/hrka/shahbaz/hardwareconnection/HardwareConnection.kt` | `HardwareConnection`, the public facade and lifecycle owner. It discovers the exact board, coordinates permission/open/handshake/maintenance, publishes `StateFlow` state, serializes guarded commands, tracks ACKs, and closes the link safely. |
+| `src/main/kotlin/ir/hrka/shahbaz/hardwareconnection/BoardModels.kt` | Public contract: `HardwareConnectionConfig`, `BoardConnectionState`, `BoardTelemetrySnapshot`, typed SHT30/MS5611/VL53L0X values, rangefinder roles/lifecycles, device/status/diagnostic models, and guarded actuator request/result types. |
+| `src/main/kotlin/ir/hrka/shahbaz/hardwareconnection/internal/protocol/WireProtocol.kt` | Protocol v2 constants and message vocabulary, COBS, CRC-32C, bounded frame accumulator, frame codec, safe request builders, and strict response/payload decoders. |
+| `src/main/kotlin/ir/hrka/shahbaz/hardwareconnection/internal/protocol/BoardProtocolSession.kt` | One attachment's parser, outbound/inbound modulo-`u32` sequences, session token, time mappings, priority-aware replay window, and command encoding. Detach resets all session state. |
+| `src/main/kotlin/ir/hrka/shahbaz/hardwareconnection/internal/usb/AndroidUsbCdcTransport.kt` | Direct `UsbManager` adapter: exact VID/PID discovery, CDC interface/endpoint selection, control transfers, generation-scoped reader, bulk I/O, and DTR/RTS handling. |
+| `src/main/kotlin/ir/hrka/shahbaz/hardwareconnection/internal/usb/CdcSessionPolicy.kt` | Pure policy for CDC line coding and logical DTR session transitions. |
+| `src/main/kotlin/ir/hrka/shahbaz/hardwareconnection/internal/UsbPermissionPolicy.kt` | Reconciles permission broadcasts with authoritative attachment and `UsbManager.hasPermission` state. |
+| `src/main/kotlin/ir/hrka/shahbaz/hardwareconnection/internal/ReceiverRegistration.kt` | Transactional registration/rollback for permission and USB lifecycle receivers. |
+| `src/main/kotlin/ir/hrka/shahbaz/hardwareconnection/internal/HandshakePolicy.kt` | Pure decisions for retrying/expiring TimeSync and advancing the staged Ready handshake. |
+| `src/main/kotlin/ir/hrka/shahbaz/hardwareconnection/internal/DeviceInfoValidator.kt` | Validates Protocol v2, ESP32-S3 identity, memory/capability facts, and known fatal/advisory board issue bits. |
+| `src/main/kotlin/ir/hrka/shahbaz/hardwareconnection/internal/MaintenancePolicy.kt` | Periodic heartbeat/status/time-sync decisions, heartbeat expiry, sensor deadlines, and detach/re-enumeration grace policy. |
+| `src/main/kotlin/ir/hrka/shahbaz/hardwareconnection/internal/TelemetryStore.kt` | Per-sensor validation and state, mapped observation timestamps, staleness/no-response recovery, QNH-derived altitude, rangefinder lifecycle, and bounded unknown-sensor retention. |
+| `src/main/kotlin/ir/hrka/shahbaz/hardwareconnection/internal/ActuatorCommandGuard.kt` | Global opt-in, Ready-state, runtime-capability, queue, freshness, and pulse-bound checks for actuator requests. |
+| `src/main/kotlin/ir/hrka/shahbaz/hardwareconnection/internal/QuadXMotorFrameValidator.kt` | Requires exactly one copy of channels `0..3`, an active four-channel board, and valid PWM values before a coherent motor frame can be queued. |
+| `src/main/AndroidManifest.xml` | Declares USB Host as optional, keeping installation possible on unsupported devices so the API can report a typed failure. |
+| `src/test/kotlin/.../internal/protocol/WireProtocolTest.kt` | Golden frame, codec, parser, session, freshness, replay/reordering, payload, and ACK/NACK contract tests shared conceptually with firmware. |
+| `src/test/kotlin/.../internal/TelemetryStoreTest.kt` | Typed sensor parsing, timing, lifecycle, timeout/recovery, QNH, range, and unknown-sensor retention tests. |
+| `src/test/kotlin/.../internal/usb/CdcSessionPolicyTest.kt` | Logical CDC session and control-line policy tests. |
+| `src/test/kotlin/.../internal/UsbPermissionPolicyTest.kt`, `HandshakePolicyTest.kt`, `MaintenancePolicyTest.kt`, `ReceiverRegistrationTest.kt`, `DeviceInfoValidatorTest.kt`, `ActuatorCommandGuardTest.kt`, and `QuadXMotorFrameValidatorTest.kt` | Focused permission, handshake, maintenance, registration, device-validation, actuator-gating, and complete motor-frame tests. |
+| `src/test/kotlin/.../BoardModelsTest.kt` | Public configuration, value-object, and boundary invariant tests. |
+
+The module depends only on `:core:flight_black_box` internally and exposes Kotlin coroutines because
+`StateFlow` is part of the public API. It has no dependency on `:core:autopilot`,
+`:core:flight_controller`, a feature, or `:app`; that separation prevents transport code from
+silently acquiring mission authority.
 
 ## Public contract
 
@@ -131,6 +208,43 @@ that role becomes live again. A disabled, initializing, or sample-less degraded 
 own fresh first-sample deadline when it transitions to `LIVE`; repeated status reports cannot keep
 extending that deadline. Delayed samples cannot override an explicit non-`LIVE` lifecycle, and a
 malformed or replayed sample cannot satisfy or cancel the first-sample deadline.
+
+### VL53L0X wire semantics and limits
+
+`Vl53l0xTelemetry.rawRangeStatus` is the unmodified value extracted by firmware from
+`RESULT_RANGE_STATUS` bits 6:3. It is **not** ST's normalized API `RangeStatus`. The board currently
+accepts raw codes `0` and `11`, matching the pinned PX4 register-level driver, whereas UM2039's
+statement that `RangeStatus == 0` means valid applies only after ST's API has translated internal
+device status. These two number spaces must not be mixed or given the same enum labels. The
+transport keeps the field explicitly named `rawRangeStatus` for that reason.
+
+The current `signalQualityPercent` is also not a measured optical confidence percentage. Firmware
+publishes `100` for a control-eligible raw-status/distance pair and rejects other readings, so the
+field is a binary eligibility indicator until real signal-rate/quality evidence is implemented.
+Consumers must not infer that `100` guarantees a reflective, unobstructed, safe landing surface.
+
+ST specifies ranging **up to** 2 m under favorable conditions. The official datasheet shows that
+representative guaranteed/typical range becomes much shorter outdoors and on lower-reflectance
+targets. Therefore Android treats 2 m as the maximum accepted switching boundary, not guaranteed
+acquisition range: it consumes the first fresh valid reading `<= 2 m` and never waits for exactly
+2,000 mm. Sunlight, target reflectance and angle, field of view, cover windows, dust, vibration,
+mounting, and cross-talk require physical testing. See the
+[VL53L0X datasheet](https://www.st.com/resource/en/datasheet/vl53l0x.pdf),
+[API manual](https://www.st.com/resource/en/user_manual/um2039-world-smallest-timeofflight-ranging-and-gesture-detection-sensor-application-programming-interface-stmicroelectronics.pdf),
+[multi-device application note](https://www.st.com/resource/en/application_note/dm00280486-using-multiple-vl53l0x-in-a-single-design-stmicroelectronics.pdf), and
+[cover-window guidance](https://www.st.com/resource/en/application_note/dm00326504-vl53l0x-ranging-module-cover-window-guidelines-stmicroelectronics.pdf).
+
+All four devices power up at the same 7-bit address `0x29`. Sharing only SDA GPIO8 and SCL GPIO9
+cannot identify four sensors. The current board design requires four independently controlled
+active-low XSHUT lines, releasing and readdressing the sensors one at a time to `0x30..0x33`, or a
+separately designed I2C multiplexer. The proposed GPIO12..15 XSHUT assignment is still physical
+evidence to verify, not a fact established by Android tests.
+
+Android preserves the range timestamp supplied by the board and uses it for freshness. In the
+current firmware that timestamp is taken around publication rather than at exact optical
+acquisition, so acquisition-to-publication latency and worst-case ground-channel cadence remain
+explicit board/HIL gaps. Likewise, Android requires both `LIVE` lifecycle and a fresh accepted
+ground sample because the current board lifecycle can become live before its first valid reading.
 
 ## Safety boundary
 

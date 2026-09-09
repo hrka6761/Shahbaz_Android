@@ -1,6 +1,6 @@
 # `:core:compass`
 
-`:compass` is a reusable, UI-free Android library for observing the device's display-corrected
+`:core:compass` is a reusable, UI-free Android library for observing the device's display-corrected
 orientation. It owns Android sensor discovery and registration, magnetic-heading calculation,
 optional true-north correction, circular smoothing, update throttling, accuracy normalization, and
 typed failure reporting.
@@ -60,6 +60,11 @@ core/compass/
 
 The `ir.hrka.compass` package is the supported public API. The `internal` package contains the
 Android sensor implementation and pure calculation rules and is not a consumer API.
+
+In Shahbaz, both `:feature:map:impl` and `:feature:dashboard:impl` expose compass types in their
+public state. The map feature owns the observation lifecycle and supplies accepted location fixes
+for true-north correction; Compose rendering belongs to `:core:designsystem`. See the
+[project overview](../../README.md) for the full application data flow and dependency graph.
 
 ## Add the dependency
 

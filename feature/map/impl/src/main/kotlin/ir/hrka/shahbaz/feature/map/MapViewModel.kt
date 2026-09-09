@@ -71,8 +71,7 @@ import kotlinx.coroutines.withContext
  * callbacks. Permission results are forwarded through [onPermissionResult], while destination
  * and altitude-profile actions are handled by [setDestination], [clearDestination],
  * [advanceToCruiseAltitude], [returnToDestinationSelection], [updateCruiseAltitude],
- * [updateDestinationGroundAltitude], [confirmCruiseAltitude], and [clearConfirmedFlightPlan].
- * Consumers observe [uiState].
+ * [confirmCruiseAltitude], and [clearConfirmedFlightPlan]. Consumers observe [uiState].
  *
  * @param application Application used to obtain process-scoped Android services and resources.
  */
@@ -534,28 +533,7 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    /**
-     * Stores the signed destination-ground elevation draft and clears any earlier confirmation.
-     *
-     * @param input User-entered landing-surface elevation relative to takeoff, in meters.
-     */
-    fun updateDestinationGroundAltitude(input: String) {
-        val beforeValid =
-            _uiState.value.destinationGroundAltitudeAboveOriginMeters != null
-        _uiState.update { state -> state.updateDestinationGroundAltitude(input) }
-        FlightBlackBox.record(
-            type = FbbEventType.VALUE,
-            description = "destination ground altitude above origin draft updated",
-            metadata = mapOf(
-                "inputLength" to input.length,
-                "wasValid" to beforeValid,
-                "isValid" to
-                    (_uiState.value.destinationGroundAltitudeAboveOriginMeters != null),
-            ),
-        )
-    }
-
-    /** Confirms both valid altitude inputs while the altitude-profile step is active. */
+    /** Confirms the valid cruise-altitude input while the altitude step is active. */
     fun confirmCruiseAltitude() {
         val before = _uiState.value
         val blocker = before.flightPlanConfirmationBlocker

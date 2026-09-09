@@ -436,6 +436,7 @@ data class PhoneSensorSnapshot(
  * @property relativeHumidityPercent SHT30 relative humidity percentage, when available.
  * @property pressurePascal MS5611 pressure in pascals, when available.
  * @property altitudeAboveMeanSeaLevelMeters Barometric altitude derived from board pressure and QNH.
+ * @property downwardRangeMeters Optically valid VL53L0X slant range along the downward sensor ray.
  */
 data class ExternalSensorSnapshot(
     /**
@@ -454,6 +455,8 @@ data class ExternalSensorSnapshot(
      * Exposes the altitudeAboveMeanSeaLevelMeters value.
      */
     val altitudeAboveMeanSeaLevelMeters: TimedSensorValue<Double>? = null,
+    /** Latest optically valid downward rangefinder distance, in meters. */
+    val downwardRangeMeters: TimedSensorValue<Double>? = null,
 ) {
     init {
         require(temperatureCelsius == null || temperatureCelsius.value.isFinite())
@@ -466,6 +469,10 @@ data class ExternalSensorSnapshot(
         require(
             altitudeAboveMeanSeaLevelMeters == null ||
                 altitudeAboveMeanSeaLevelMeters.value.isFinite(),
+        )
+        require(
+            downwardRangeMeters == null ||
+                downwardRangeMeters.value.isFinite() && downwardRangeMeters.value > 0.0,
         )
     }
 }
@@ -1009,6 +1016,7 @@ data class QuadXMotorLayout(
  * @property criticalSensorMaxAgeMillis Maximum age for attitude and angular-rate samples.
  * @property altitudeSensorMaxAgeMillis Maximum age for pressure/altitude samples.
  * @property positionSensorMaxAgeMillis Maximum age for geographic position samples.
+ * @property groundRangeSensorMaxAgeMillis Maximum age for terminal-landing range observations.
  * @property boardStateMaxAgeMillis Maximum age for board readiness and actuator-state observations.
  * @property maximumCommandLifetimeMillis Longest accepted pilot-command validity interval.
  * @property commandFutureToleranceMillis Allowed positive timestamp skew for a command.
@@ -1022,6 +1030,7 @@ data class QuadXMotorLayout(
  * @property maximumFlyingThrottle Highest normalized throttle sent while armed.
  * @property hoverThrottle Approximate normalized throttle required for hover.
  * @property maxTiltRadians Absolute roll/pitch attitude limit in radians.
+ * @property groundRangeMaximumTiltRadians Maximum tilt accepted when projecting downward range.
  * @property maxBodyRateRadPerSecond Per-axis body-rate limits in radians per second.
  * @property attitudeGains Proportional attitude gains.
  * @property rateGains Angular-rate PID gains.
@@ -1069,6 +1078,8 @@ data class FlightControllerConfig(
      * Exposes the positionSensorMaxAgeMillis value.
      */
     val positionSensorMaxAgeMillis: Long = 1_500,
+    /** Maximum accepted age of a downward range sample used by terminal landing. */
+    val groundRangeSensorMaxAgeMillis: Long = 250,
     /**
      * Exposes the boardStateMaxAgeMillis value.
      */
@@ -1121,6 +1132,8 @@ data class FlightControllerConfig(
      * Exposes the maxTiltRadians value.
      */
     val maxTiltRadians: Double = 35.0 * PI / 180.0,
+    /** Terminal range control is rejected above this body-down/NED-down angle. */
+    val groundRangeMaximumTiltRadians: Double = 30.0 * PI / 180.0,
     /**
      * Exposes the maxBodyRateRadPerSecond value.
      */
@@ -1186,6 +1199,7 @@ data class FlightControllerConfig(
         require(criticalSensorMaxAgeMillis > 0)
         require(altitudeSensorMaxAgeMillis > 0)
         require(positionSensorMaxAgeMillis > 0)
+        require(groundRangeSensorMaxAgeMillis > 0)
         require(boardStateMaxAgeMillis > 0)
         require(maximumCommandLifetimeMillis > 0)
         require(commandFutureToleranceMillis >= 0)
@@ -1198,6 +1212,10 @@ data class FlightControllerConfig(
         require(maximumFlyingThrottle in minimumFlyingThrottle..1.0)
         require(hoverThrottle in minimumFlyingThrottle..maximumFlyingThrottle)
         require(maxTiltRadians in 0.01..(PI / 2.0))
+        require(
+            groundRangeMaximumTiltRadians.isFinite() &&
+                groundRangeMaximumTiltRadians in 0.0..maxTiltRadians,
+        )
         require(minComponent(maxBodyRateRadPerSecond) > 0.0)
         require(minComponent(positionGains) >= 0.0)
         require(maximumHorizontalVelocityMetersPerSecond > 0.0)
@@ -1230,6 +1248,35 @@ enum class FlightControllerArmingState {
 
     /** Emergency stop was requested and remains latched until reset. */
     EMERGENCY_STOPPED,
+}
+
+/**
+ * Horizontal local-position hold with terminal vertical control referenced only to ground range.
+ *
+ * This primitive intentionally contains no barometric/local-NED altitude target. It is suitable
+ * only while a fresh, tilt-corrected downward range and its independently derived vertical rate
+ * are available.
+ */
+data class GroundRelativePositionControlTarget(
+    /** Horizontal local-NED target; z must be zero and is not used as an altitude. */
+    val horizontalPositionNedMeters: Vector3d,
+    /** Desired vertical distance from the downward sensor to the landing surface. */
+    val heightAboveGroundMeters: Double,
+    /** Positive downward velocity feed-forward. */
+    val descentRateFeedForwardMetersPerSecond: Double = 0.0,
+    val yawNedRadians: Double? = null,
+    val yawRateFeedForwardRadPerSecond: Double = 0.0,
+) : FlightControlSetpoint {
+    init {
+        require(horizontalPositionNedMeters.z == 0.0)
+        require(heightAboveGroundMeters.isFinite() && heightAboveGroundMeters >= 0.0)
+        require(
+            descentRateFeedForwardMetersPerSecond.isFinite() &&
+                descentRateFeedForwardMetersPerSecond >= 0.0,
+        )
+        require(yawNedRadians == null || yawNedRadians.isFinite())
+        require(yawRateFeedForwardRadPerSecond.isFinite())
+    }
 }
 
 /**
@@ -1268,8 +1315,12 @@ data class LocalNavigationReference(
  * @property angularVelocityBodyRadPerSecond Measured body-FRD angular rates in radians per second.
  * @property localPositionNedMeters Estimated local NED position in meters, when available.
  * @property localVelocityNedMetersPerSecond Estimated local NED velocity in m/s, when available.
+ * @property horizontalPositionNedMeters Barometer-independent local horizontal position (z=0).
+ * @property horizontalVelocityNedMetersPerSecond Barometer-independent horizontal velocity (z=0).
  * @property altitudeAboveOriginMeters Estimated altitude above the captured local origin altitude.
  * @property verticalVelocityMetersPerSecond Estimated climb velocity; positive means climb.
+ * @property heightAboveGroundMeters Tilt-corrected height from the downward rangefinder.
+ * @property groundRelativeVerticalVelocityMetersPerSecond Range-derived height rate; positive is up.
  * @property attitudeObservedAtNanos Timestamp of the newest attitude-contributing sample.
  * @property angularVelocityObservedAtNanos Timestamp of the body-rate sample.
  * @property altitudeObservedAtNanos Timestamp of the altitude sample.
@@ -1297,6 +1348,10 @@ data class VehicleStateEstimate(
      * Exposes the localVelocityNedMetersPerSecond value.
      */
     val localVelocityNedMetersPerSecond: Vector3d? = null,
+    /** Local horizontal position with z fixed to zero, independent of barometric availability. */
+    val horizontalPositionNedMeters: Vector3d? = null,
+    /** Local horizontal velocity with z fixed to zero, independent of barometric availability. */
+    val horizontalVelocityNedMetersPerSecond: Vector3d? = null,
     /**
      * Exposes the altitudeAboveOriginMeters value.
      */
@@ -1305,6 +1360,10 @@ data class VehicleStateEstimate(
      * Exposes the verticalVelocityMetersPerSecond value.
      */
     val verticalVelocityMetersPerSecond: Double? = null,
+    /** Current vertical sensor-to-surface distance from the downward rangefinder. */
+    val heightAboveGroundMeters: Double? = null,
+    /** Time derivative of [heightAboveGroundMeters]; positive means moving away from the ground. */
+    val groundRelativeVerticalVelocityMetersPerSecond: Double? = null,
     /**
      * Exposes the attitudeObservedAtNanos value.
      */
@@ -1329,11 +1388,31 @@ data class VehicleStateEstimate(
      * Exposes the velocityObservedAtNanos value.
      */
     val velocityObservedAtNanos: Long? = null,
+    /** Timestamp of [horizontalPositionNedMeters]. */
+    val horizontalPositionObservedAtNanos: Long? = null,
+    /** Timestamp of [horizontalVelocityNedMetersPerSecond]. */
+    val horizontalVelocityObservedAtNanos: Long? = null,
+    /** Timestamp of [heightAboveGroundMeters]. */
+    val groundRangeObservedAtNanos: Long? = null,
+    /** Timestamp of [groundRelativeVerticalVelocityMetersPerSecond]. */
+    val groundRelativeVerticalVelocityObservedAtNanos: Long? = null,
 ) {
     init {
         require(attitudeBodyToNed.norm() > 1e-9)
         require(altitudeAboveOriginMeters == null || altitudeAboveOriginMeters.isFinite())
         require(verticalVelocityMetersPerSecond == null || verticalVelocityMetersPerSecond.isFinite())
+        require(
+            horizontalPositionNedMeters == null || horizontalPositionNedMeters.z == 0.0,
+        )
+        require(
+            horizontalVelocityNedMetersPerSecond == null ||
+                horizontalVelocityNedMetersPerSecond.z == 0.0,
+        )
+        require(heightAboveGroundMeters == null || heightAboveGroundMeters.isFinite() && heightAboveGroundMeters > 0.0)
+        require(
+            groundRelativeVerticalVelocityMetersPerSecond == null ||
+                groundRelativeVerticalVelocityMetersPerSecond.isFinite(),
+        )
         require(
             listOfNotNull(
                 attitudeObservedAtNanos,
@@ -1342,6 +1421,10 @@ data class VehicleStateEstimate(
                 verticalVelocityObservedAtNanos,
                 positionObservedAtNanos,
                 velocityObservedAtNanos,
+                horizontalPositionObservedAtNanos,
+                horizontalVelocityObservedAtNanos,
+                groundRangeObservedAtNanos,
+                groundRelativeVerticalVelocityObservedAtNanos,
             ).all { it >= 0 },
         )
     }
@@ -1393,6 +1476,9 @@ enum class FlightControllerHealthIssueCode {
 
     /** A complete local NED velocity estimate is unavailable for the requested target. */
     VELOCITY_UNAVAILABLE,
+
+    /** A fresh downward rangefinder height is unavailable for terminal landing. */
+    GROUND_RANGE_UNAVAILABLE,
 
     /** Board readiness observation is stale. */
     BOARD_STATE_STALE,

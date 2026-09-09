@@ -379,6 +379,286 @@ class FlightControllerTest {
         assertTrue(abs(requireNotNull(second.tracking.altitudeErrorMeters)) < abs(requireNotNull(first.tracking.altitudeErrorMeters)))
     }
 
+    /** Terminal landing can become fully operational without any usable pressure altitude. */
+    @Test
+    fun groundRelativeTargetArmsAndRunsWithFirstFreshRangeAndStalePressure() {
+        val config = FlightControllerConfig(groundRangeSensorMaxAgeMillis = 50)
+        val controller = FlightController.create(config)
+        val now = 1_000_000_000L
+        val origin = GeoPoint(35.0, 51.0)
+        val warmup = command(1, now, levelAttitudeTarget(), validForMillis = 500)
+        val stalePressure = TimedSensorValue(80_000, 0L)
+
+        controller.step(
+            input = healthyInput(
+                timestampNanos = now,
+                altitudeMslMeters = null,
+                pressurePascal = null,
+                location = origin,
+            ).let { input ->
+                input.copy(external = input.external.copy(pressurePascal = stalePressure))
+            },
+            command = warmup,
+            lifecycleRequest = FlightControllerLifecycleRequest.HOLD_DISARMED,
+        )
+
+        val target = GroundRelativePositionControlTarget(
+            horizontalPositionNedMeters = Vector3d.ZERO,
+            heightAboveGroundMeters = 1.0,
+        )
+        val landingCommand = command(2, now + 20.ms, target, validForMillis = 500)
+        val armRequested = controller.step(
+            input = healthyInput(
+                timestampNanos = now + 20.ms,
+                altitudeMslMeters = null,
+                pressurePascal = null,
+                downwardRangeMeters = 1.0,
+                location = origin,
+            ).let { input ->
+                input.copy(external = input.external.copy(pressurePascal = stalePressure))
+            },
+            command = landingCommand,
+            lifecycleRequest = FlightControllerLifecycleRequest.ARM,
+        )
+
+        assertEquals(FlightControllerArmingState.ARMING, armRequested.armingState)
+        assertTrue(armRequested.health.canArm)
+        assertFalse(armRequested.health.hasIssue(FlightControllerHealthIssueCode.ALTITUDE_UNAVAILABLE))
+        assertFalse(
+            armRequested.health.hasIssue(
+                FlightControllerHealthIssueCode.VERTICAL_VELOCITY_UNAVAILABLE,
+            ),
+        )
+        assertFalse(
+            armRequested.health.hasIssue(FlightControllerHealthIssueCode.GROUND_RANGE_UNAVAILABLE),
+        )
+        assertEquals(null, armRequested.estimate.altitudeAboveOriginMeters)
+        assertEquals(1.0, armRequested.estimate.heightAboveGroundMeters!!, 0.0)
+        assertEquals(null, armRequested.estimate.groundRelativeVerticalVelocityMetersPerSecond)
+
+        val running = controller.step(
+            input = healthyInput(
+                timestampNanos = now + 30.ms,
+                altitudeMslMeters = null,
+                pressurePascal = null,
+                downwardRangeMeters = 1.0,
+                location = origin,
+                boardArmed = true,
+            ).let { input ->
+                input.copy(external = input.external.copy(pressurePascal = stalePressure))
+            },
+            command = landingCommand,
+            lifecycleRequest = FlightControllerLifecycleRequest.RUN,
+        )
+
+        assertEquals(FlightControllerArmingState.ARMED, running.armingState)
+        assertEquals(ControlTargetStatus.REACHED, running.tracking.targetStatus)
+        assertVectorEquals(Vector3d.ZERO, requireNotNull(running.tracking.positionErrorNedMeters))
+        assertVectorEquals(
+            Vector3d.ZERO,
+            requireNotNull(running.tracking.velocityErrorNedMetersPerSecond),
+        )
+        assertEquals(0.0, running.tracking.altitudeErrorMeters!!, 0.0)
+        assertTrue(running.actuatorActions.single() is FlightControllerActuatorAction.ApplyMotorPwm)
+    }
+
+    /** A stale range cannot arm terminal landing even when all unrelated inputs remain healthy. */
+    @Test
+    fun staleDownwardRangeProducesSpecificUnavailableHealthAndNoMotorMotion() {
+        val config = FlightControllerConfig(groundRangeSensorMaxAgeMillis = 50)
+        val controller = FlightController.create(config)
+        val now = 1_000_000_000L
+        val origin = GeoPoint(35.0, 51.0)
+        controller.step(
+            healthyInput(now, location = origin),
+            command(1, now, levelAttitudeTarget(), validForMillis = 500),
+            FlightControllerLifecycleRequest.HOLD_DISARMED,
+        )
+        val stepTime = now + 100.ms
+        val target = GroundRelativePositionControlTarget(Vector3d.ZERO, 1.0)
+
+        val output = controller.step(
+            input = healthyInput(
+                timestampNanos = stepTime,
+                downwardRangeMeters = 1.0,
+                downwardRangeTimestampNanos = stepTime - 50.ms - 1L,
+                location = origin,
+            ),
+            command = command(2, stepTime, target),
+            lifecycleRequest = FlightControllerLifecycleRequest.ARM,
+        )
+
+        assertEquals(FlightControllerArmingState.DISARMED, output.armingState)
+        assertEquals(ControlTargetStatus.UNAVAILABLE, output.tracking.targetStatus)
+        assertTrue(output.health.hasIssue(FlightControllerHealthIssueCode.GROUND_RANGE_UNAVAILABLE))
+        assertFalse(output.health.hasIssue(FlightControllerHealthIssueCode.ALTITUDE_UNAVAILABLE))
+        assertEquals(listOf(FlightControllerActuatorAction.Disarm), output.actuatorActions)
+        assertEquals(listOf(1_000, 1_000, 1_000, 1_000), output.motors.map { it.pulseMicros })
+    }
+
+    /** Range freshness is inclusive at the configured limit and rejects older/future samples. */
+    @Test
+    fun estimatorAppliesExactDownwardRangeFreshnessBoundaries() {
+        val config = FlightControllerConfig(groundRangeSensorMaxAgeMillis = 50)
+        val now = 1_000_000_000L
+
+        val boundary = StateEstimator(config).update(
+            healthyInput(
+                timestampNanos = now,
+                downwardRangeMeters = 2.0,
+                downwardRangeTimestampNanos = now - 50.ms,
+            ),
+        )
+        val tooOld = StateEstimator(config).update(
+            healthyInput(
+                timestampNanos = now,
+                downwardRangeMeters = 2.0,
+                downwardRangeTimestampNanos = now - 50.ms - 1L,
+            ),
+        )
+        val future = StateEstimator(config).update(
+            healthyInput(
+                timestampNanos = now,
+                downwardRangeMeters = 2.0,
+                downwardRangeTimestampNanos = now + 1L,
+            ),
+        )
+
+        assertEquals(2.0, boundary.heightAboveGroundMeters!!, 0.0)
+        assertEquals(now - 50.ms, boundary.groundRangeObservedAtNanos)
+        assertEquals(null, tooOld.heightAboveGroundMeters)
+        assertEquals(null, future.heightAboveGroundMeters)
+    }
+
+    /** Only distinct, contiguous range acquisitions determine terminal vertical velocity. */
+    @Test
+    fun estimatorDerivesGroundVelocityFromRangeTimestampsAndResetsAfterGap() {
+        val config = FlightControllerConfig(groundRangeSensorMaxAgeMillis = 250)
+        val estimator = StateEstimator(config)
+        val now = 1_000_000_000L
+        estimator.update(
+            healthyInput(
+                timestampNanos = now,
+                altitudeMslMeters = 100.0,
+                downwardRangeMeters = 2.0,
+            ),
+        )
+        val descending = estimator.update(
+            healthyInput(
+                timestampNanos = now + 100.ms,
+                altitudeMslMeters = 500.0,
+                downwardRangeMeters = 1.9,
+            ),
+        )
+
+        assertEquals(4_000.0, descending.verticalVelocityMetersPerSecond!!, 1e-9)
+        assertEquals(-1.0, descending.groundRelativeVerticalVelocityMetersPerSecond!!, 1e-9)
+        assertEquals(now + 100.ms, descending.groundRelativeVerticalVelocityObservedAtNanos)
+
+        val duplicate = estimator.update(
+            healthyInput(
+                timestampNanos = now + 110.ms,
+                altitudeMslMeters = 500.0,
+                downwardRangeMeters = 0.5,
+                downwardRangeTimestampNanos = now + 100.ms,
+            ),
+        )
+        assertEquals(1.9, duplicate.heightAboveGroundMeters!!, 0.0)
+        assertEquals(-1.0, duplicate.groundRelativeVerticalVelocityMetersPerSecond!!, 1e-9)
+
+        val afterGap = estimator.update(
+            healthyInput(
+                timestampNanos = now + 400.ms,
+                altitudeMslMeters = 100.0,
+                downwardRangeMeters = 1.8,
+            ),
+        )
+        assertEquals(1.8, afterGap.heightAboveGroundMeters!!, 0.0)
+        assertEquals(null, afterGap.groundRelativeVerticalVelocityMetersPerSecond)
+        assertEquals(null, afterGap.groundRelativeVerticalVelocityObservedAtNanos)
+    }
+
+    /** Slant range is projected vertically and rejected when attitude exceeds the safe cone. */
+    @Test
+    fun estimatorTiltCorrectsDownwardRangeAndRejectsExcessiveTilt() {
+        val config = FlightControllerConfig(groundRangeMaximumTiltRadians = 30.0 * PI / 180.0)
+        val now = 1_000_000_000L
+        val acceptedTilt = 20.0 * PI / 180.0
+        val accepted = StateEstimator(config).update(
+            healthyInput(
+                timestampNanos = now,
+                attitude = Quaterniond.fromEuler(acceptedTilt, 0.0, 0.0),
+                downwardRangeMeters = 2.0,
+            ),
+        )
+        val rejected = StateEstimator(config).update(
+            healthyInput(
+                timestampNanos = now,
+                attitude = Quaterniond.fromEuler(31.0 * PI / 180.0, 0.0, 0.0),
+                downwardRangeMeters = 2.0,
+            ),
+        )
+
+        assertEquals(2.0 * cos(acceptedTilt), accepted.heightAboveGroundMeters!!, 1e-9)
+        assertEquals(null, rejected.heightAboveGroundMeters)
+        assertEquals(null, rejected.groundRangeObservedAtNanos)
+    }
+
+    /** Changing or removing pressure-state fields cannot alter range-relative control output. */
+    @Test
+    fun groundRelativeControllerIsIndependentFromPressureAltitudeAndClimbRate() {
+        val config = FlightControllerConfig()
+        val target = GroundRelativePositionControlTarget(
+            horizontalPositionNedMeters = Vector3d(3.0, -2.0, 0.0),
+            heightAboveGroundMeters = 0.4,
+            descentRateFeedForwardMetersPerSecond = 0.2,
+            yawNedRadians = 0.3,
+        )
+        val rangeState = VehicleStateEstimate(
+            attitudeBodyToNed = Quaterniond.IDENTITY,
+            horizontalPositionNedMeters = Vector3d(2.0, -1.0, 0.0),
+            horizontalVelocityNedMetersPerSecond = Vector3d(0.1, -0.2, 0.0),
+            heightAboveGroundMeters = 1.0,
+            groundRelativeVerticalVelocityMetersPerSecond = -0.25,
+        )
+        val highPressureAltitudeState = rangeState.copy(
+            localPositionNedMeters = Vector3d(2.0, -1.0, -500.0),
+            localVelocityNedMetersPerSecond = Vector3d(0.1, -0.2, -80.0),
+            altitudeAboveOriginMeters = 500.0,
+            verticalVelocityMetersPerSecond = 80.0,
+        )
+        val lowPressureAltitudeState = rangeState.copy(
+            localPositionNedMeters = Vector3d(2.0, -1.0, 200.0),
+            localVelocityNedMetersPerSecond = Vector3d(0.1, -0.2, 60.0),
+            altitudeAboveOriginMeters = -200.0,
+            verticalVelocityMetersPerSecond = -60.0,
+        )
+
+        val highResult = PositionController(config).updateGroundRelative(
+            target,
+            highPressureAltitudeState,
+            dtSeconds = 0.01,
+        )
+        val lowResult = PositionController(config).updateGroundRelative(
+            target,
+            lowPressureAltitudeState,
+            dtSeconds = 0.01,
+        )
+        val absentResult = PositionController(config).updateGroundRelative(
+            target,
+            rangeState,
+            dtSeconds = 0.01,
+        )
+
+        assertEquals(highResult, lowResult)
+        assertEquals(highResult, absentResult)
+        assertVectorEquals(
+            Vector3d(1.0, -1.0, 0.6),
+            requireNotNull(highResult.tracking.positionErrorNedMeters),
+        )
+        assertEquals(-0.6, highResult.tracking.altitudeErrorMeters!!, 1e-12)
+    }
+
     /**
      * Runs the headingWraparoundUsesShortestRotationAcrossPi operation.
      */
@@ -667,6 +947,43 @@ class FlightControllerTest {
                 relativeHumidityPercent = TimedSensorValue(101.0, 0L),
             )
         }
+        assertThrows(IllegalArgumentException::class.java) {
+            ExternalSensorSnapshot(downwardRangeMeters = TimedSensorValue(0.0, 0L))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ExternalSensorSnapshot(
+                downwardRangeMeters = TimedSensorValue(Double.NaN, 0L),
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            GroundRelativePositionControlTarget(Vector3d(0.0, 0.0, 0.1), 1.0)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            GroundRelativePositionControlTarget(Vector3d.ZERO, -0.1)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            GroundRelativePositionControlTarget(
+                Vector3d.ZERO,
+                1.0,
+                descentRateFeedForwardMetersPerSecond = -0.1,
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            FlightControllerConfig(groundRangeSensorMaxAgeMillis = 0)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            FlightControllerConfig(
+                groundRangeMaximumTiltRadians = 36.0 * PI / 180.0,
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            VehicleStateEstimate(heightAboveGroundMeters = 0.0)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            VehicleStateEstimate(
+                horizontalPositionNedMeters = Vector3d(0.0, 0.0, 0.1),
+            )
+        }
     }
 
     /**
@@ -904,7 +1221,10 @@ class FlightControllerTest {
         boardArmed: Boolean = false,
         attitude: Quaterniond = Quaterniond.IDENTITY,
         angularVelocity: Vector3d = Vector3d.ZERO,
-        altitudeMslMeters: Double = 100.0,
+        altitudeMslMeters: Double? = 100.0,
+        pressurePascal: Int? = 101_325,
+        downwardRangeMeters: Double? = null,
+        downwardRangeTimestampNanos: Long = sensorTimestampNanos,
         location: GeoPoint? = null,
     ): FlightControllerInput = FlightControllerInput(
         timestampNanos = timestampNanos,
@@ -927,11 +1247,13 @@ class FlightControllerTest {
         external = ExternalSensorSnapshot(
             temperatureCelsius = TimedSensorValue(25.0, sensorTimestampNanos),
             relativeHumidityPercent = TimedSensorValue(40.0, sensorTimestampNanos),
-            pressurePascal = TimedSensorValue(101_325, sensorTimestampNanos),
-            altitudeAboveMeanSeaLevelMeters = TimedSensorValue(
-                altitudeMslMeters,
-                sensorTimestampNanos,
-            ),
+            pressurePascal = pressurePascal?.let { TimedSensorValue(it, sensorTimestampNanos) },
+            altitudeAboveMeanSeaLevelMeters = altitudeMslMeters?.let {
+                TimedSensorValue(it, sensorTimestampNanos)
+            },
+            downwardRangeMeters = downwardRangeMeters?.let {
+                TimedSensorValue(it, downwardRangeTimestampNanos)
+            },
         ),
         board = FlightControllerBoardState(
             ready = true,

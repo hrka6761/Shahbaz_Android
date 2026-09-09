@@ -11,6 +11,7 @@ import ir.hrka.shahbaz.flightcontracts.FlightControllerLifecycleRequest
 import ir.hrka.shahbaz.flightcontracts.FlightControllerOutput
 import ir.hrka.shahbaz.flightcontracts.FlightControllerSnapshot
 import ir.hrka.shahbaz.flightcontracts.GeoPoint
+import ir.hrka.shahbaz.flightcontracts.GroundRelativePositionControlTarget
 import ir.hrka.shahbaz.flightcontracts.LocalNavigationReference
 import ir.hrka.shahbaz.flightcontracts.PositionControlTarget
 import ir.hrka.shahbaz.flightcontracts.Vector3d
@@ -26,21 +27,16 @@ import org.junit.Test
 class PointToPointAutopilotTest {
     @Test
     fun `invalid mission is rejected and static issues remain visible while idle`() {
-        val plan = validPlan(
-            targetAltitudeMeters = 12.0,
-            destinationGroundAltitudeMeters = 9.0,
-        )
+        val plan = validPlan(targetAltitudeMeters = 12.0)
         val config = AutopilotConfig(
             maximumMissionDistanceMeters = 5.0,
             maximumCruiseAltitudeAboveOriginMeters = 10.0,
-            maximumDestinationGroundOffsetMeters = 8.0,
-            minimumCruiseClearanceMeters = 5.0,
+            minimumCruiseClearanceMeters = 15.0,
         )
         val autopilot = Autopilot.create(plan, config)
         val expected = setOf(
             AutopilotIssueCode.MISSION_DISTANCE_EXCEEDED,
             AutopilotIssueCode.CRUISE_ALTITUDE_EXCEEDED,
-            AutopilotIssueCode.DESTINATION_GROUND_OFFSET_EXCEEDED,
             AutopilotIssueCode.INSUFFICIENT_CRUISE_CLEARANCE,
         )
 
@@ -351,12 +347,12 @@ class PointToPointAutopilotTest {
         assertVectorEquals(destination, landing.positionTarget())
 
         val touchdownPosition = harness.destinationLocal().copy(
-            z = -harness.plan.destinationGroundAltitudeAboveOriginMeters,
+            z = -SIMULATED_DESTINATION_PRESSURE_ALTITUDE_METERS,
         )
         val firstGroundEvidence = harness.step(
             armingState = FlightControllerArmingState.ARMED,
             position = touchdownPosition,
-            altitudeMeters = harness.plan.destinationGroundAltitudeAboveOriginMeters,
+            altitudeMeters = SIMULATED_DESTINATION_PRESSURE_ALTITUDE_METERS,
             localVelocity = Vector3d.ZERO,
             verticalVelocityMetersPerSecond = 0.0,
             landingState = LandedState.ON_GROUND,
@@ -367,7 +363,7 @@ class PointToPointAutopilotTest {
             deltaMillis = harness.config.touchdownConfirmationMillis,
             armingState = FlightControllerArmingState.ARMED,
             position = touchdownPosition,
-            altitudeMeters = harness.plan.destinationGroundAltitudeAboveOriginMeters,
+            altitudeMeters = SIMULATED_DESTINATION_PRESSURE_ALTITUDE_METERS,
             localVelocity = Vector3d.ZERO,
             verticalVelocityMetersPerSecond = 0.0,
             landingState = LandedState.ON_GROUND,
@@ -379,7 +375,7 @@ class PointToPointAutopilotTest {
         val awaitingBoardConfirmation = harness.step(
             armingState = FlightControllerArmingState.DISARMING,
             position = touchdownPosition,
-            altitudeMeters = harness.plan.destinationGroundAltitudeAboveOriginMeters,
+            altitudeMeters = SIMULATED_DESTINATION_PRESSURE_ALTITUDE_METERS,
             landingState = LandedState.ON_GROUND,
         )
         assertEquals(AutopilotPhase.DISARMING, awaitingBoardConfirmation.snapshot.phase)
@@ -388,7 +384,7 @@ class PointToPointAutopilotTest {
         val completed = harness.step(
             armingState = FlightControllerArmingState.DISARMED,
             position = touchdownPosition,
-            altitudeMeters = harness.plan.destinationGroundAltitudeAboveOriginMeters,
+            altitudeMeters = SIMULATED_DESTINATION_PRESSURE_ALTITUDE_METERS,
             landingState = LandedState.ON_GROUND,
         )
         assertEquals(AutopilotPhase.COMPLETED, completed.snapshot.phase)
@@ -769,7 +765,8 @@ class PointToPointAutopilotTest {
         )
         val harness = MissionHarness(config = config)
         harness.enterLanding(observeAirborne = true)
-        val altitude = harness.plan.destinationGroundAltitudeAboveOriginMeters + 0.2
+        // Pressure altitude is intentionally unrelated to the 0.2 m ground range.
+        val altitude = SIMULATED_DESTINATION_PRESSURE_ALTITUDE_METERS + 7.0
         val position = harness.destinationLocal().copy(z = -altitude)
 
         val detectorOnly = harness.step(
@@ -779,7 +776,7 @@ class PointToPointAutopilotTest {
         )
         assertEquals(AutopilotPhase.LANDING, detectorOnly.snapshot.phase)
         assertEquals(
-            LandingRangeAidState.HOLDING_FOR_VALID_RANGE,
+            LandingRangeAidState.INACTIVE,
             detectorOnly.snapshot.landingRangeAidState,
         )
 
@@ -801,6 +798,9 @@ class PointToPointAutopilotTest {
         )
         assertEquals(AutopilotPhase.LANDING, firstCombinedEvidence.snapshot.phase)
         assertEquals(LandingRangeAidState.ACTIVE, firstCombinedEvidence.snapshot.landingRangeAidState)
+        val terminalTarget = firstCombinedEvidence.groundRelativeTarget()
+        assertVectorEquals(harness.destinationLocal(), terminalTarget.horizontalPositionNedMeters)
+        assertEquals(0.2, terminalTarget.heightAboveGroundMeters, 0.000001)
 
         val confirmed = harness.step(
             deltaMillis = config.touchdownConfirmationMillis,
@@ -814,17 +814,58 @@ class PointToPointAutopilotTest {
     }
 
     @Test
-    fun `required downward range blocks preflight until a fresh plausible sample exists`() {
+    fun `pressure altitude cannot influence landing target after two metre handover`() {
+        val config = fastConfig().copy(
+            requireGroundRangeForTouchdown = true,
+            groundRangeRequiredConsecutiveSamples = 3,
+        )
+        val harness = MissionHarness(config = config)
+        harness.enterLanding(observeAirborne = true)
+        val destination = harness.destinationLocal()
+
+        val first = harness.step(
+            position = destination.copy(z = -50.0),
+            altitudeMeters = 50.0,
+            groundRangeDistanceMeters = 2.0,
+        )
+        assertEquals(LandingRangeAidState.ACQUIRING, first.snapshot.landingRangeAidState)
+        assertEquals(2.0, first.groundRelativeTarget().heightAboveGroundMeters, 0.000001)
+
+        harness.step(
+            position = destination.copy(z = 25.0),
+            altitudeMeters = -25.0,
+            groundRangeDistanceMeters = 1.99,
+        )
+        val active = harness.step(
+            position = destination.copy(z = -1_000.0),
+            altitudeMeters = 1_000.0,
+            groundRangeDistanceMeters = 1.98,
+        )
+
+        assertEquals(LandingRangeAidState.ACTIVE, active.snapshot.landingRangeAidState)
+        val target = active.groundRelativeTarget()
+        assertVectorEquals(destination, target.horizontalPositionNedMeters)
+        assertEquals(1.98, target.heightAboveGroundMeters, 0.000001)
+        assertEquals(
+            config.finalDescentRateMetersPerSecond,
+            target.descentRateFeedForwardMetersPerSecond,
+            0.0,
+        )
+    }
+
+    @Test
+    fun `required downward range blocks preflight until sensor is operational with fresh sample`() {
         val config = fastConfig().copy(requireGroundRangeForTouchdown = true)
         val plan = validPlan()
         val autopilot = Autopilot.create(plan, config)
         var now = 1_000L.ms
 
         val started = autopilot.step(
-            readyInput(plan, now, groundRange = null),
+            readyInput(plan, now, groundRangeSensorOperational = false),
             AutopilotRequest.START,
         )
         assertEquals(AutopilotPhase.PREFLIGHT, started.snapshot.phase)
+        assertTrue(AutopilotIssueCode.GROUND_RANGE_UNUSABLE in started.snapshot.issueCodes())
 
         val missing = autopilot.step(
             readyInput(
@@ -859,20 +900,20 @@ class PointToPointAutopilotTest {
         val harness = MissionHarness()
         harness.enterLanding(observeAirborne = false)
         val destinationGround = harness.destinationLocal().copy(
-            z = -harness.plan.destinationGroundAltitudeAboveOriginMeters,
+            z = -SIMULATED_DESTINATION_PRESSURE_ALTITUDE_METERS,
         )
 
         harness.step(
             armingState = FlightControllerArmingState.ARMED,
             position = destinationGround,
-            altitudeMeters = harness.plan.destinationGroundAltitudeAboveOriginMeters,
+            altitudeMeters = SIMULATED_DESTINATION_PRESSURE_ALTITUDE_METERS,
             landingState = LandedState.ON_GROUND,
         )
         val stillLanding = harness.step(
             deltaMillis = harness.config.touchdownConfirmationMillis,
             armingState = FlightControllerArmingState.ARMED,
             position = destinationGround,
-            altitudeMeters = harness.plan.destinationGroundAltitudeAboveOriginMeters,
+            altitudeMeters = SIMULATED_DESTINATION_PRESSURE_ALTITUDE_METERS,
             landingState = LandedState.ON_GROUND,
         )
         assertEquals(AutopilotPhase.LANDING, stillLanding.snapshot.phase)
@@ -880,20 +921,20 @@ class PointToPointAutopilotTest {
         harness.step(
             armingState = FlightControllerArmingState.ARMED,
             position = destinationGround,
-            altitudeMeters = harness.plan.destinationGroundAltitudeAboveOriginMeters,
+            altitudeMeters = SIMULATED_DESTINATION_PRESSURE_ALTITUDE_METERS,
             landingState = LandedState.AIRBORNE,
         )
         harness.step(
             armingState = FlightControllerArmingState.ARMED,
             position = destinationGround,
-            altitudeMeters = harness.plan.destinationGroundAltitudeAboveOriginMeters,
+            altitudeMeters = SIMULATED_DESTINATION_PRESSURE_ALTITUDE_METERS,
             landingState = LandedState.ON_GROUND,
         )
         val disarming = harness.step(
             deltaMillis = harness.config.touchdownConfirmationMillis,
             armingState = FlightControllerArmingState.ARMED,
             position = destinationGround,
-            altitudeMeters = harness.plan.destinationGroundAltitudeAboveOriginMeters,
+            altitudeMeters = SIMULATED_DESTINATION_PRESSURE_ALTITUDE_METERS,
             landingState = LandedState.ON_GROUND,
         )
         assertEquals(AutopilotPhase.DISARMING, disarming.snapshot.phase)
@@ -908,19 +949,19 @@ class PointToPointAutopilotTest {
         val harness = MissionHarness(config = config)
         harness.enterLanding(observeAirborne = true)
         val ground = harness.destinationLocal().copy(
-            z = -harness.plan.destinationGroundAltitudeAboveOriginMeters,
+            z = -SIMULATED_DESTINATION_PRESSURE_ALTITUDE_METERS,
         )
         harness.step(
             deltaMillis = 2L,
             position = ground,
-            altitudeMeters = harness.plan.destinationGroundAltitudeAboveOriginMeters,
+            altitudeMeters = SIMULATED_DESTINATION_PRESSURE_ALTITUDE_METERS,
             landingState = LandedState.ON_GROUND,
         )
 
         val disarming = harness.step(
             deltaMillis = config.touchdownConfirmationMillis,
             position = ground,
-            altitudeMeters = harness.plan.destinationGroundAltitudeAboveOriginMeters,
+            altitudeMeters = SIMULATED_DESTINATION_PRESSURE_ALTITUDE_METERS,
             landingState = LandedState.ON_GROUND,
             safetyStatus = healthySafety(harness.now + config.touchdownConfirmationMillis.ms).copy(
                 windWithinLimits = false,
@@ -937,13 +978,13 @@ class PointToPointAutopilotTest {
         val harness = MissionHarness()
         harness.enterLanding(observeAirborne = true)
         val destinationGround = harness.destinationLocal().copy(
-            z = -harness.plan.destinationGroundAltitudeAboveOriginMeters,
+            z = -SIMULATED_DESTINATION_PRESSURE_ALTITUDE_METERS,
         )
 
         val unavailable = harness.step(
             armingState = FlightControllerArmingState.ARMED,
             position = destinationGround,
-            altitudeMeters = harness.plan.destinationGroundAltitudeAboveOriginMeters,
+            altitudeMeters = SIMULATED_DESTINATION_PRESSURE_ALTITUDE_METERS,
             landingState = LandedState.UNAVAILABLE,
         )
         assertEquals(AutopilotPhase.LANDING, unavailable.snapshot.phase)
@@ -951,7 +992,7 @@ class PointToPointAutopilotTest {
         val stale = harness.step(
             armingState = FlightControllerArmingState.ARMED,
             position = destinationGround,
-            altitudeMeters = harness.plan.destinationGroundAltitudeAboveOriginMeters,
+            altitudeMeters = SIMULATED_DESTINATION_PRESSURE_ALTITUDE_METERS,
             landingState = LandedState.ON_GROUND,
             landingObservedAtNanos = harness.now -
                 (harness.config.maximumLandingObservationAgeMillis + 1L).ms,
@@ -961,7 +1002,7 @@ class PointToPointAutopilotTest {
         val moving = harness.step(
             armingState = FlightControllerArmingState.ARMED,
             position = destinationGround,
-            altitudeMeters = harness.plan.destinationGroundAltitudeAboveOriginMeters,
+            altitudeMeters = SIMULATED_DESTINATION_PRESSURE_ALTITUDE_METERS,
             localVelocity = Vector3d(
                 harness.config.maximumTouchdownHorizontalSpeedMetersPerSecond + 0.01,
                 0.0,
@@ -974,7 +1015,7 @@ class PointToPointAutopilotTest {
         harness.step(
             armingState = FlightControllerArmingState.ARMED,
             position = destinationGround,
-            altitudeMeters = harness.plan.destinationGroundAltitudeAboveOriginMeters,
+            altitudeMeters = SIMULATED_DESTINATION_PRESSURE_ALTITUDE_METERS,
             landingState = LandedState.ON_GROUND,
         )
         val firstObservation = harness.now
@@ -983,7 +1024,7 @@ class PointToPointAutopilotTest {
             deltaMillis = harness.config.touchdownConfirmationMillis + 1L,
             armingState = FlightControllerArmingState.ARMED,
             position = destinationGround,
-            altitudeMeters = harness.plan.destinationGroundAltitudeAboveOriginMeters,
+            altitudeMeters = SIMULATED_DESTINATION_PRESSURE_ALTITUDE_METERS,
             landingState = LandedState.ON_GROUND,
             landingObservedAtNanos = firstObservation,
         )
@@ -992,7 +1033,7 @@ class PointToPointAutopilotTest {
         val regressedObservation = harness.step(
             armingState = FlightControllerArmingState.ARMED,
             position = destinationGround,
-            altitudeMeters = harness.plan.destinationGroundAltitudeAboveOriginMeters,
+            altitudeMeters = SIMULATED_DESTINATION_PRESSURE_ALTITUDE_METERS,
             landingState = LandedState.ON_GROUND,
             landingObservedAtNanos = firstObservation - 1L.ms,
         )
@@ -1001,7 +1042,7 @@ class PointToPointAutopilotTest {
         harness.step(
             armingState = FlightControllerArmingState.ARMED,
             position = destinationGround,
-            altitudeMeters = harness.plan.destinationGroundAltitudeAboveOriginMeters,
+            altitudeMeters = SIMULATED_DESTINATION_PRESSURE_ALTITUDE_METERS,
             landingState = LandedState.ON_GROUND,
         )
         val restartedAt = harness.now
@@ -1009,7 +1050,7 @@ class PointToPointAutopilotTest {
             deltaMillis = harness.config.touchdownConfirmationMillis,
             armingState = FlightControllerArmingState.ARMED,
             position = destinationGround,
-            altitudeMeters = harness.plan.destinationGroundAltitudeAboveOriginMeters,
+            altitudeMeters = SIMULATED_DESTINATION_PRESSURE_ALTITUDE_METERS,
             landingState = LandedState.ON_GROUND,
             landingObservedAtNanos = restartedAt + harness.config.touchdownConfirmationMillis.ms,
         )
@@ -1098,6 +1139,9 @@ class PointToPointAutopilotTest {
         (requireNotNull(flightControlCommand).setpoint as PositionControlTarget)
             .localPositionNedMeters
 
+    private fun AutopilotOutput.groundRelativeTarget(): GroundRelativePositionControlTarget =
+        requireNotNull(flightControlCommand).setpoint as GroundRelativePositionControlTarget
+
     private fun assertVectorEquals(expected: Vector3d, actual: Vector3d) {
         assertEquals(expected.x, actual.x, 0.000001)
         assertEquals(expected.y, actual.y, 0.000001)
@@ -1106,12 +1150,10 @@ class PointToPointAutopilotTest {
 
     private fun validPlan(
         targetAltitudeMeters: Double = 20.0,
-        destinationGroundAltitudeMeters: Double = 2.0,
     ): FlightPlan = FlightPlan(
         origin = GeoCoordinate(35.6892, 51.3890),
         destination = GeoCoordinate(35.6893, 51.3890),
         targetAltitudeAboveOriginMeters = targetAltitudeMeters,
-        destinationGroundAltitudeAboveOriginMeters = destinationGroundAltitudeMeters,
     )
 
     private fun fastConfig(
@@ -1162,6 +1204,7 @@ class PointToPointAutopilotTest {
             signalQualityPercent = 100,
             observedAtNanos = now,
         ),
+        groundRangeSensorOperational: Boolean = true,
         safetyStatus: AutopilotSafetyStatus = healthySafety(now),
         armingState: FlightControllerArmingState = FlightControllerArmingState.DISARMED,
         reference: GeoPoint? = GeoPoint(plan.origin.latitude, plan.origin.longitude),
@@ -1191,6 +1234,7 @@ class PointToPointAutopilotTest {
         navigationFix = navigationFix,
         landingObservation = landingObservation,
         groundRange = groundRange,
+        groundRangeSensorOperational = groundRangeSensorOperational,
         safetyStatus = safetyStatus,
     )
 
@@ -1218,6 +1262,12 @@ class PointToPointAutopilotTest {
             },
             localPositionNedMeters = localPosition,
             localVelocityNedMetersPerSecond = localVelocity,
+            horizontalPositionNedMeters = localPosition?.let { position ->
+                Vector3d(position.x, position.y, 0.0)
+            },
+            horizontalVelocityNedMetersPerSecond = localVelocity?.let { velocity ->
+                Vector3d(velocity.x, velocity.y, 0.0)
+            },
             altitudeAboveOriginMeters = altitudeMeters,
             verticalVelocityMetersPerSecond = verticalVelocityMetersPerSecond,
             altitudeObservedAtNanos = if (altitudeMeters == null) null else now,
@@ -1230,6 +1280,8 @@ class PointToPointAutopilotTest {
             },
             positionObservedAtNanos = if (localPosition == null) null else now,
             velocityObservedAtNanos = if (localVelocity == null) null else now,
+            horizontalPositionObservedAtNanos = if (localPosition == null) null else now,
+            horizontalVelocityObservedAtNanos = if (localVelocity == null) null else now,
         )
         val lastOutput = if (includeLastOutput) {
             FlightControllerOutput(
@@ -1457,4 +1509,8 @@ class PointToPointAutopilotTest {
 
     private val Long.ms: Long
         get() = this * 1_000_000L
+
+    private companion object {
+        const val SIMULATED_DESTINATION_PRESSURE_ALTITUDE_METERS = 2.0
+    }
 }

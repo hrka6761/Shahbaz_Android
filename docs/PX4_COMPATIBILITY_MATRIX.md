@@ -31,12 +31,12 @@ logging subsystems.
 
 ## Audit basis and meaning of status
 
-This matrix was prepared on 2026-09-02 from these local working copies:
+This matrix was initially prepared on 2026-09-02 and updated on 2026-09-06 from these local
+working copies:
 
-- Shahbaz Android baseline `45ad8fc7ff24e684adf3df0887bbc97cc47663d5`, including the current
-  uncommitted flight-policy, contract-boundary, dashboard, and rangefinder changes;
-- Shahbaz interface-board baseline `654e6722427cc45e102290a6816513dda994b0d6`, including the current
-  uncommitted four-VL53L0X changes; and
+- Shahbaz Android `56dca1275a04f7f72e4282accf2c12947887cb78`, plus the current uncommitted
+  destination-ground-input removal and range-only terminal-landing revision;
+- Shahbaz interface-board `c969f219426af23fbf658a00f5e050bbfab9d5cb`; and
 - clean PX4 `main` at `8f43cf7268b88ad23abcc63c0fbbfa43eb42b9e3`
   (`v1.18.0-beta1-496-g8f43cf7268`).
 
@@ -74,14 +74,14 @@ Statuses mean:
 
 | Area | PX4 reference behavior | Current Shahbaz evidence | Status and gap |
 | --- | --- | --- | --- |
-| State estimation | PX4 EKF2 performs delayed multi-sensor fusion, covariance propagation, innovation checks, source switching, bias estimation, terrain estimation, and estimator status reporting. | `StateEstimator` derives attitude/rate, barometric altitude/vertical velocity, and GNSS-derived local position/velocity from phone and board samples. | **Analogous subset, major gap.** It is not EKF2 and lacks equivalent uncertainty, bias, delay, redundancy, innovation, reset, and sensor-fault machinery. |
+| State estimation | PX4 EKF2 performs delayed multi-sensor fusion, covariance propagation, innovation checks, source switching, bias estimation, terrain estimation, and estimator status reporting. | `StateEstimator` derives attitude/rate, barometric altitude/vertical velocity, GNSS-derived local position/velocity, and a separate tilt-corrected downward-range height/range-rate pair from phone and board samples. | **Analogous subset, major gap.** It is not EKF2 and lacks equivalent uncertainty, bias, delay, redundancy, innovation, reset, terrain-state, and sensor-fault machinery. |
 | Attitude and body-rate control | PX4 multicopter attitude and rate modules run reviewed feedback laws with parameterization, constraints, saturation handling, and extensive integration history. | The custom controller has quaternion attitude feedback, body-rate PID, limits, and anti-windup. | **Analogous subset.** Math-level tests do not establish equivalent dynamics, tuning, timing, actuator response, or disturbance rejection. |
-| Position, velocity, and altitude control | PX4 generates and tracks constrained trajectories through its multicopter position-control stack. | Shahbaz has position/velocity/altitude cascades and accepts bounded position targets with feed-forward. | **Analogous subset.** No PX4 trajectory-generator parity, estimator coupling, or airframe-validated tuning. |
+| Position, velocity, and altitude control | PX4 generates and tracks constrained trajectories through its multicopter position-control stack. | Shahbaz has position/velocity/altitude cascades, bounded local-NED targets, and a distinct ground-relative target whose terminal vertical feedback is range-only. | **Analogous subset.** No PX4 trajectory-generator parity, estimator coupling, or airframe-validated tuning. |
 | Control allocation | PX4 control allocation supports configured geometries, effectiveness matrices, failures, multiple actuator types, and output drivers. | `QuadXControlAllocator` maps thrust/torque to four PWM values using one Quad-X layout and reports saturation. | **Analogous subset.** No equivalent actuator-effectiveness model, motor-failure handling, dynamic allocation, ESC telemetry feedback, or supported output ecosystem. |
 | Point-to-point mission | PX4 Navigator, mission modes, flight tasks, commander, and land/RTL behavior cooperate through published state and parameters. | `PointToPointAutopilot` performs preflight, arm, vertical takeoff, direct cruise, landing, touchdown confirmation, disarm, abort-to-origin, and emergency-state transitions. | **Implemented for the stated policy, not PX4 mission parity.** It is one mission state machine without the full Navigator/Commander/flight-mode system. |
 | Straight route and smooth motion | PX4 produces constrained setpoints and controllers close the loop on estimated state. | Shahbaz uses acceleration-bounded triangular/trapezoidal profiles, velocity feed-forward, target settling, and maximum trajectory lead. | **Implemented (software), external validation required.** The path is direct in local NED, but smooth/stable physical motion depends on estimation, timing, tuning, propulsion, and wind tests. |
 | Takeoff | PX4 takeoff behavior is integrated with commander state, land detector, estimator validity, constraints, and failsafes. | The custom policy commands a vertical position profile over the captured origin and waits for sustained target tracking. | **Analogous subset.** Production arming providers are absent, so the present app cannot execute physical takeoff. |
-| Landing | PX4 landing coordinates navigation, position control, estimator/terrain information, land detection, thrust behavior, and failsafes. | Shahbaz has two-rate descent, a 2 m downward-range handover, final-descent hold on unusable range, and sustained independent touchdown requirements. | **Analogous subset.** The range aid does not replace the estimator reference, and the production independent land detector is not connected. |
+| Landing | PX4 landing coordinates navigation, position control, estimator/terrain information, land detection, thrust behavior, and failsafes. | Shahbaz uses a pressure/local-altitude approach above the terminal zone, then latches a distinct range-only vertical-control target on accepted downward readings at or below 2 m; unusable range holds descent, and touchdown still needs sustained independent evidence. | **Analogous subset.** This is not PX4 EKF terrain/range fusion, and the production independent land detector is not connected. |
 | Wind response | PX4 rejects bounded disturbances through its estimator and closed feedback loops; safety behavior depends on configuration and available wind/airspeed information. | Shahbaz feedback loops can mathematically correct measured error, while `AutopilotSafetyStatus.windWithinLimits` gates/contains the mission. | **Scaffolded/gated.** No production wind provider, calibrated envelope, or flight evidence exists. Never describe this as protection from arbitrary wind. |
 | Geofence, route, and airspace | PX4 has geofence, mission feasibility, traffic/airspace integrations, and configurable failsafe actions. | The autopilot checks a direct-route corridor and requires affirmative route, destination-zone, and geofence booleans from external owners. | **Scaffolded/gated.** Default providers are unavailable; no terrain/obstacle volume or authoritative airspace service is integrated. |
 | Collision prevention | PX4 can integrate obstacle-distance data with collision-prevention behavior. | Up, front-left, and front-right VL53L0X values are displayed but are not consumed by the mission policy. | **Missing control behavior.** The three channels are telemetry only; they must not be represented as obstacle avoidance. |
@@ -119,12 +119,12 @@ feature.
 | Unique device selection | Board code holds all sensors in shutdown, releases them sequentially, verifies identity, and assigns `0x30`, `0x31`, `0x32`, and `0x33`. | **Implemented (software).** Four independent XSHUT controls or a separately implemented mux are mandatory. |
 | XSHUT pins | Kconfig proposes GPIO12/13/14/15 for ground/up/front-left/front-right and checks uniqueness/conflicts. Enablement also requires a non-empty physical-review evidence record. | **Scaffolded/gated.** These are proposals, not a wiring fact. Record the actual pins and electrical review; otherwise leave `SHAHBAZ_VL53L0X_ENABLE=n`. |
 | Roles and identity | Instance 0 = ground, 1 = up, 2 = front-left, 3 = front-right, consistently represented by board and Android enums. | **Implemented (software).** Permanently label harnesses and verify orientation on the assembled airframe. |
-| Driver scheduling | The cooperative driver performs at most one bounded bus/recovery/XSHUT operation per step, uses round-robin work, timeouts, retry backoff, and shared-bus invalidation. | **Implemented (software).** Measure actual bus utilization, sensor rate, worst-case latency, simultaneous optical interference, and recovery on hardware. |
-| Measurement validity | Board parsing retains raw range status, accepts the same conservative PX4-driver status codes, and limits control-eligible distance to 30–2000 mm. | **Implemented policy.** Current signal quality is derived as 100/0 from status/range rather than a calibrated continuous confidence measure. Surface reflectance, sunlight, cover glass, dust, angle, and crosstalk remain uncharacterized. |
+| Driver scheduling | The cooperative driver performs at most one bounded bus/recovery/XSHUT operation per step and uses round-robin work, timeouts, retry backoff, and shared-bus invalidation. It currently serializes four single-shot measurements; the nominal interval is applied after publication, and `SetSensorRate` changes one shared cadence rather than the requested instance independently. | **Incomplete for terminal control.** A bounded, prioritized Ground cadence, per-instance rate behavior, immediate deadline rescheduling, and protection from slow auxiliary recovery are still required. Measure source cadence, bus utilization, acquisition-to-publication latency, optical interference, and recovery on hardware after that revision. |
+| Measurement validity | Firmware sends raw `RESULT_RANGE_STATUS` bits 6:3, accepts raw codes `0` and `11` like the pinned PX4 register-level driver, and limits control-eligible distance to 30–2000 mm. | **Implemented binary policy with naming/evidence gaps.** Raw device codes are not the normalized ST API `RangeStatus`; API status `0` means valid only after API translation. Current quality `100/0` is synthetic eligibility, not calibrated optical confidence. Rename/document raw codes precisely and characterize reflectance, sunlight, cover glass, dust, angle, and crosstalk. |
 | Protocol and Android decoding | Protocol SensorId 3 carries four instances; Android validates exact field types, limits, status/quality consistency, freshness, lifecycle, and retains last-good values independently. | **Implemented (software).** Run USB corruption, loss, reorder, restart, and real-sensor fault tests. |
 | Dashboard display | Four labelled values are shown independently: ground clearance, obstacle above, front-left obstacle, and front-right obstacle. | **Implemented (software).** Verify labels against the physical harness and accessibility/layout on target devices. |
-| Landing handover | Only the ground channel enters autopilot. At or below 2 m, three distinct fresh accepted samples are required; checks cover quality, tilt projection, timestamps, continuity/jumps, and barometer disagreement. Loss near the surface commands altitude hold rather than blind barometric descent. | **Implemented policy, not PX4 EKF range aid.** Validate mounting offset, landing-gear geometry, ground slope, rotor vibration/dust, surfaces, transitions around 2 m, and every rejection/loss case in HIL and flight test. |
-| Touchdown | Default policy additionally requires ground range at or below 0.5 m plus fresh independent `ON_GROUND`, low speed, bounded position/altitude, prior airborne evidence, and sustained confirmation. | **Scaffolded/gated.** The production independent land detector is absent. Range alone must never disarm the aircraft. |
+| Landing handover | Only Ground enters autopilot. The first qualifying fresh vertically projected reading `<= 2 m` arrests the approach target; three distinct advancing accepted samples establish active final descent. Handover then stays latched, and `GroundRelativePositionControlTarget` uses range height/range-derived vertical speed without barometric comparison or altitude translation. Invalid/lost range stops target descent and reports hold. | **Software revision active, not PX4 EKF range aid.** Focused tests must pass before marking complete. Then validate acquisition margin, mounting offset, landing-gear geometry, slope, vibration/dust, surfaces, transitions around 2 m, and every rejection/loss case in HIL and flight test. |
+| Touchdown | Default final target is 0.15 m sensor-to-surface clearance and separate proximity evidence permits at most 0.5 m, plus fresh independent `ON_GROUND`, low horizontal and range-derived vertical speed, bounded horizontal position, prior airborne evidence, and sustained confirmation. | **Scaffolded/gated.** Calibrate 0.15 m from the actual sensor face to ground with the landing gear loaded. The production independent land detector is absent; range alone must never disarm the aircraft. |
 | Other three sensors | Their telemetry is preserved for later use. | **No obstacle-control use.** Up/front sensors currently neither alter the route nor stop the vehicle. |
 | PX4 message equivalence | PX4 `DistanceSensor` describes min/max range, variance, signal quality, horizontal/vertical field of view, quaternion/orientation, and timestamps. | **Not equivalent.** Shahbaz has fixed role mapping and a private payload; it lacks the complete PX4 topic metadata/fusion path. |
 
@@ -132,19 +132,35 @@ The pinned PX4 VL53L0X driver configures a 2 m maximum and 25-degree field of vi
 through its rangefinder abstraction. Reusing part of that register sequence under its included
 BSD-3-Clause notice does not make the Shahbaz driver or system PX4-compatible.
 
+The 2 m figure is not a guaranteed detection distance. ST's [datasheet][st-datasheet] table reports, for example,
+white-target indoor minimum/typical range of about 1.2 m/>2 m, white-target outdoor range of about
+0.6/0.8 m, and gray-target outdoor range of about 0.4/0.5 m under its stated test conditions. A
+real landing surface may therefore first become valid well below 2 m. The handover must trigger on
+the first sustained fresh valid sample at or below the ceiling, with enough prior approach-rate
+margin to stop safely; it must not wait for exact equality or assume that a missing 2 m sample is a
+sensor fault. UM2039 supports continuous and timed-continuous ranging; a production implementation
+must consume data-ready results once, clear the interrupt, timestamp acquisition, and prove its
+worst-case cadence on the four-device shared bus.
+Cover material and aperture design must also follow ST's [cover-window guidance][st-cover-window].
+
 ## Information required before a mission can be authorized
 
 The routine operator setup should collect only mission intent that cannot be derived safely:
 
 - destination coordinate;
-- cruise altitude above the takeoff surface; and
-- destination ground elevation relative to takeoff, unless a trusted terrain/elevation source
-  supplies it.
+- cruise altitude above the takeoff surface.
 
 The origin should be captured from a fresh, accurate live navigation fix and confirmed against the
 controller's immutable local reference. "Starting altitude" is ambiguous: Shahbaz currently treats
 the requested positive value as **cruise altitude above takeoff**, not an absolute MSL altitude and
 not the aircraft's height while still on the ground.
+
+Destination ground height relative to takeoff is deliberately not requested. During the approach,
+the aircraft descends conservatively until the downward sensor establishes the terminal surface.
+At the first sustained fresh valid vertically projected range `<= 2 m`, the final vertical target
+and feedback become ground-relative and remain range-only through touchdown. The calibrated landed
+sensor-to-ground clearance, not a user-entered endpoint elevation and not pressure altitude,
+defines the target floor.
 
 The following are required mission/vehicle evidence, but should normally come from authoritative
 providers and configuration rather than repeated free-form operator entry:
@@ -227,3 +243,4 @@ Until the acceptance gates above are completed, documentation and UI must use th
 [st-datasheet]: https://www.st.com/resource/en/datasheet/vl53l0x.pdf
 [st-an4846]: https://www.st.com/resource/en/application_note/an4846-using-multiple-vl53l0x-in-a-single-design-stmicroelectronics.pdf
 [st-api]: https://www.st.com/resource/en/user_manual/um2039-world-smallest-timeofflight-ranging-and-gesture-detection-sensor-application-programming-interface-stmicroelectronics.pdf
+[st-cover-window]: https://www.st.com/resource/en/application_note/dm00326504-vl53l0x-ranging-module-cover-window-guidelines-stmicroelectronics.pdf

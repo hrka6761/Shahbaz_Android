@@ -116,6 +116,8 @@ data class AutopilotInput(
     val navigationFix: AutopilotNavigationFix? = null,
     val landingObservation: AutopilotLandingObservation = AutopilotLandingObservation(),
     val groundRange: AutopilotGroundRangeObservation? = null,
+    /** True only while board lifecycle reports the physical downward sensor operational. */
+    val groundRangeSensorOperational: Boolean = false,
     val safetyStatus: AutopilotSafetyStatus = AutopilotSafetyStatus(),
 ) {
     init {
@@ -127,7 +129,6 @@ data class AutopilotInput(
 enum class AutopilotIssueCode {
     MISSION_DISTANCE_EXCEEDED,
     CRUISE_ALTITUDE_EXCEEDED,
-    DESTINATION_GROUND_OFFSET_EXCEEDED,
     INSUFFICIENT_CRUISE_CLEARANCE,
     NAVIGATION_FIX_MISSING,
     NAVIGATION_FIX_STALE,
@@ -179,7 +180,6 @@ data class AutopilotConfig(
     val maximumOriginErrorMeters: Double = 15.0,
     val maximumMissionDistanceMeters: Double = 2_000.0,
     val maximumCruiseAltitudeAboveOriginMeters: Double = 120.0,
-    val maximumDestinationGroundOffsetMeters: Double = 120.0,
     val minimumCruiseClearanceMeters: Double = 5.0,
     val routeCorridorRadiusMeters: Double = 40.0,
     val takeoffMaximumSpeedMetersPerSecond: Double = 1.5,
@@ -190,16 +190,13 @@ data class AutopilotConfig(
     val targetSettleMillis: Long = 1_000L,
     val touchdownConfirmationMillis: Long = 1_000L,
     val touchdownHorizontalToleranceMeters: Double = 1.5,
-    val touchdownAltitudeToleranceMeters: Double = 1.0,
     val maximumTouchdownHorizontalSpeedMetersPerSecond: Double = 0.75,
     val maximumTouchdownVerticalSpeedMetersPerSecond: Double = 0.7,
     val landingDescentRateMetersPerSecond: Double = 0.8,
     val finalDescentRateMetersPerSecond: Double = 0.25,
     val landingMaximumAccelerationMetersPerSecondSquared: Double = 0.5,
-    val flareHeightMeters: Double = 2.0,
     val maximumGroundRangeAgeMillis: Long = 250L,
     val groundRangeEngageHeightMeters: Double = 2.0,
-    val groundRangeReleaseHeightMeters: Double = 2.2,
     val groundRangeMinimumQualityPercent: Int = 50,
     val groundRangeRequiredConsecutiveSamples: Int = 3,
     val groundRangeMaximumSampleGapMillis: Long = 200L,
@@ -207,7 +204,8 @@ data class AutopilotConfig(
     val groundRangeMaximumTiltRadians: Double = PI / 6.0,
     val groundRangeMaximumVerticalRateMetersPerSecond: Double = 3.0,
     val groundRangeJumpAllowanceMeters: Double = 0.15,
-    val groundRangeMaximumBarometerDisagreementMeters: Double = 1.5,
+    /** Calibrated sensor-to-surface distance with the landing gear resting under flight load. */
+    val touchdownGroundRangeMeters: Double = 0.15,
     val requireGroundRangeForTouchdown: Boolean = true,
     val maximumTouchdownGroundRangeMeters: Double = 0.5,
     val preflightTimeoutMillis: Long = 30_000L,
@@ -229,10 +227,6 @@ data class AutopilotConfig(
         require(
             maximumCruiseAltitudeAboveOriginMeters.isFinite() &&
                 maximumCruiseAltitudeAboveOriginMeters > 0.0,
-        )
-        require(
-            maximumDestinationGroundOffsetMeters.isFinite() &&
-                maximumDestinationGroundOffsetMeters > 0.0,
         )
         require(minimumCruiseClearanceMeters.isFinite() && minimumCruiseClearanceMeters > 0.0)
         require(routeCorridorRadiusMeters.isFinite() && routeCorridorRadiusMeters > 0.0)
@@ -256,7 +250,6 @@ data class AutopilotConfig(
         require(targetSettleMillis >= 0L)
         require(touchdownConfirmationMillis >= 0L)
         require(touchdownHorizontalToleranceMeters.isFinite() && touchdownHorizontalToleranceMeters > 0.0)
-        require(touchdownAltitudeToleranceMeters.isFinite() && touchdownAltitudeToleranceMeters > 0.0)
         require(
             maximumTouchdownHorizontalSpeedMetersPerSecond.isFinite() &&
                 maximumTouchdownHorizontalSpeedMetersPerSecond >= 0.0,
@@ -272,14 +265,9 @@ data class AutopilotConfig(
             landingMaximumAccelerationMetersPerSecondSquared.isFinite() &&
                 landingMaximumAccelerationMetersPerSecondSquared > 0.0,
         )
-        require(flareHeightMeters.isFinite() && flareHeightMeters > 0.0)
         require(maximumGroundRangeAgeMillis > 0L)
         require(
             groundRangeEngageHeightMeters.isFinite() && groundRangeEngageHeightMeters > 0.0,
-        )
-        require(
-            groundRangeReleaseHeightMeters.isFinite() &&
-                groundRangeReleaseHeightMeters > groundRangeEngageHeightMeters,
         )
         require(groundRangeMinimumQualityPercent in 1..100)
         require(groundRangeRequiredConsecutiveSamples >= 2)
@@ -292,13 +280,15 @@ data class AutopilotConfig(
         )
         require(groundRangeJumpAllowanceMeters.isFinite() && groundRangeJumpAllowanceMeters >= 0.0)
         require(
-            groundRangeMaximumBarometerDisagreementMeters.isFinite() &&
-                groundRangeMaximumBarometerDisagreementMeters > 0.0,
+            touchdownGroundRangeMeters.isFinite() &&
+                touchdownGroundRangeMeters > 0.0 &&
+                touchdownGroundRangeMeters < groundRangeEngageHeightMeters,
         )
         require(
             maximumTouchdownGroundRangeMeters.isFinite() &&
                 maximumTouchdownGroundRangeMeters > 0.0 &&
-                maximumTouchdownGroundRangeMeters <= groundRangeEngageHeightMeters,
+                maximumTouchdownGroundRangeMeters <= groundRangeEngageHeightMeters &&
+                maximumTouchdownGroundRangeMeters >= touchdownGroundRangeMeters,
         )
         require(preflightTimeoutMillis > 0L)
         require(armingTimeoutMillis > 0L)

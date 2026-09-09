@@ -463,7 +463,6 @@ class FlightMissionRuntimeTest {
             origin = GeoCoordinate(35.6892, 51.3890),
             destination = GeoCoordinate(35.6900, 51.3900),
             targetAltitudeAboveOriginMeters = 20.0,
-            destinationGroundAltitudeAboveOriginMeters = 0.0,
         )
 
         fun readyConnection() = BoardConnectionState.Ready(

@@ -324,8 +324,6 @@ class MainActivity : ComponentActivity() {
                                     onReturnToDestinationSelection =
                                         mapViewModel::returnToDestinationSelection,
                                     onCruiseAltitudeChanged = mapViewModel::updateCruiseAltitude,
-                                    onDestinationGroundAltitudeChanged =
-                                        mapViewModel::updateDestinationGroundAltitude,
                                     onConfirmCruiseAltitude = {
                                         mapViewModel.confirmCruiseAltitude()
                                         if (mapViewModel.uiState.value.confirmedFlightPlan != null) {
