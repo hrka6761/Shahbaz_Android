@@ -21,6 +21,7 @@ Start with the [project overview](../../../README.md) for the end-to-end aircraf
 | --- | --- | --- |
 | `src/main/kotlin/ir/hrka/shahbaz/feature/settings/SettingsScreen.kt` | `SettingsScreen` | Material 3 screen, refresh action, back handling, summary card, and Manage Reports action. |
 | `src/main/kotlin/ir/hrka/shahbaz/feature/settings/SettingsViewModel.kt` | `SettingsViewModel`, `SettingsUiState` | Loads report details and storage statistics on `Dispatchers.IO`, then exposes immutable screen state through `StateFlow`. |
+| `src/main/kotlin/ir/hrka/shahbaz/feature/settings/SettingsPresenter.kt` | `SettingsPresenter`, `SettingsSnapshot` | Testable latest-refresh-wins cancellation and error/busy handling while preserving the last successful summary. |
 | `src/main/AndroidManifest.xml` | Empty feature manifest | Contributes no permission, component, or hardware requirement. |
 | `build.gradle.kts` | Android-library configuration | Enables Compose and depends on `:core:flight_black_box`. |
 
@@ -33,6 +34,11 @@ package `ir.hrka.shahbaz.feature.settings`.
 `SettingsViewModel` from the current Compose `ViewModelStoreOwner`. The view model calls
 `FlightBlackBox.reports(context)`, reads `storageStats()` and `getAllReportDetails()` on the IO
 dispatcher, and publishes `SettingsUiState`.
+
+Starting a refresh cancels its predecessor. Cancelled storage calls cannot publish late results or
+errors over a newer request, even if the underlying blocking IO completes later. A progress bar
+shows pending work; a visible failure message preserves the last successful totals and clears on
+retry.
 
 ```text
 :app navigation
@@ -63,7 +69,7 @@ runtime permissions.
   :feature:settings:impl:lintDebug :feature:settings:impl:assembleDebug --no-daemon
 ```
 
-There are currently no feature-local test sources, so `testDebugUnitTest` mainly verifies that the
-test variant can be configured. Manually verify refresh behavior, active/error/warning totals,
-back navigation, and the Manage Reports route. Storage semantics are tested in
-`:core:flight_black_box`.
+`SettingsPresenterTest` covers complete summary publication, failure/retry, stale success and
+exception suppression, and cancellation of redundant queued scans using controlled coroutine
+scheduling. Manually verify progress/error rendering, back navigation, and the Manage Reports
+route. Storage semantics are tested in `:core:flight_black_box`.

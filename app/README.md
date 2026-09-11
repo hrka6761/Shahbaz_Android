@@ -8,6 +8,11 @@ complete mission flow, module graph, and current flight-readiness limitations.
 
 ## Responsibilities
 
+The location-to-mission adapter preserves both provider accuracy and timestamp uncertainty in
+addition to the original monotonic acquisition time. It does not filter position or manufacture
+new sensor evidence; estimation belongs to the controller. See the
+[sensor stability design](../docs/SENSOR_ESTIMATION_AND_STABILITY.md) for all sensor consumers.
+
 - Declare the application ID, launcher activity, and application-level metadata.
 - Initialize the process-wide `FlightBlackBox` before Activity or feature work starts, and record
   process foreground/background plus Activity lifecycle transitions.

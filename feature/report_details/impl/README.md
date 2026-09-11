@@ -13,6 +13,8 @@ Start with the [project overview](../../../README.md) and the
 - Display status, file name, start/end time, duration, event/warning/error counts, and file size.
 - Read report text in bounded chunks and append only when the user requests Load More.
 - Search the report through the core report API, capped at 50 matches per query.
+- Coalesce search keystrokes with a 200 ms debounce and cancel superseded requests. Repeated Load
+  More taps reserve one page until it completes; stale results or errors cannot alter another session.
 - Copy the currently loaded text, share the private report through a scoped `FileProvider` URI, or
   export it through Android's Storage Access Framework.
 - Delete only a non-active report and audit the action in the current session.
@@ -24,6 +26,7 @@ Start with the [project overview](../../../README.md) and the
 | --- | --- | --- |
 | `src/main/kotlin/ir/hrka/shahbaz/feature/reportdetails/ReportDetailsScreen.kt` | `ReportDetailsScreen` | Details/viewer routes, Material 3 UI, copy/share/export/delete actions, and system back behavior. |
 | `src/main/kotlin/ir/hrka/shahbaz/feature/reportdetails/ReportDetailsViewModel.kt` | `ReportDetailsViewModel`, `ReportDetailsUiState`, `FbbReportDetails.isActiveReport` | Loads metadata/chunks/search matches, resolves report files, deletes eligible reports, and exposes `StateFlow`. |
+| `src/main/kotlin/ir/hrka/shahbaz/feature/reportdetails/ReportDetailsPresenter.kt` | `ReportDetailsPresenter`, `ReportDetailsDataSource` | Android-independent request coordination, cancellation, page reservation, and recoverable IO error handling. |
 | `src/main/AndroidManifest.xml` | `FileProvider` declaration | Exposes only approved report files as temporary read-only content URIs. |
 | `src/main/res/xml/flight_black_box_file_paths.xml` | Provider path policy | Limits sharing to `files/flight_black_box/reports/`. |
 | `build.gradle.kts` | Android-library configuration | Enables Compose and depends on `:core:flight_black_box`. |
@@ -57,7 +60,8 @@ loaded-text window.
 
 Sharing uses `${applicationId}.flightblackbox.fileprovider`, grants temporary read access, and
 never exposes the whole app-private files directory. Export copies to a user-selected
-`content://` destination. Active reports disable the Delete button, and the core storage layer
+`content://` destination; file lookup, provider opening and copying run on `Dispatchers.IO`.
+Active reports disable the Delete button, and the core storage layer
 enforces the same rule independently.
 
 ## Dependencies and ownership
@@ -74,7 +78,8 @@ details. Navigation to the reports list remains in `:app`; this feature has no d
   :feature:report_details:impl:lintDebug :feature:report_details:impl:assembleDebug --no-daemon
 ```
 
-There are currently no feature-local test sources. Manually verify missing/active/completed report
-states, chunk pagination, searching, clipboard copy, chooser sharing, document export, deletion,
-and back behavior from both the viewer and details page. Core storage and parser semantics are
-covered by `:core:flight_black_box` tests.
+`ReportDetailsPresenterTest` covers overlapping page requests, late metadata/search/page results,
+late errors after navigation, debounce, blank searches, deleted/missing files, and retry after IO
+failure using deterministic coroutine scheduling. Core tests additionally preserve UTF-8 across
+chunk boundaries. Manually verify clipboard copy, chooser sharing, document export, and back
+behavior on a device; JVM tests do not exercise Android providers or the rendered Compose UI.

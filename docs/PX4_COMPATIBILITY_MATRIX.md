@@ -72,9 +72,14 @@ Statuses mean:
 
 ## Guidance, navigation, estimation, and control
 
+The 2026-09-10 sensor-stability revision adds covariance-based kinematic estimation, timing
+uncertainty propagation and evidence-based settling. Its design and full consumer inventory are in
+[Sensor estimation and stability](SENSOR_ESTIMATION_AND_STABILITY.md). This changes the implemented
+custom subset, not the PX4 equivalence or physical acceptance status below.
+
 | Area | PX4 reference behavior | Current Shahbaz evidence | Status and gap |
 | --- | --- | --- | --- |
-| State estimation | PX4 EKF2 performs delayed multi-sensor fusion, covariance propagation, innovation checks, source switching, bias estimation, terrain estimation, and estimator status reporting. | `StateEstimator` derives attitude/rate, barometric altitude/vertical velocity, GNSS-derived local position/velocity, and a separate tilt-corrected downward-range height/range-rate pair from phone and board samples. | **Analogous subset, major gap.** It is not EKF2 and lacks equivalent uncertainty, bias, delay, redundancy, innovation, reset, terrain-state, and sensor-fault machinery. |
+| State estimation | PX4 EKF2 performs delayed multi-sensor fusion, covariance propagation, innovation checks, source switching, bias estimation, terrain estimation, and estimator status reporting. | `StateEstimator` uses configurable linear position/velocity covariance filters, innovation checks, systematic uncertainty floors, bounded attitude correction and independent ground-range/rate estimation; accepted source times and clock uncertainty remain explicit. | **Analogous subset, major gap.** It is not EKF2: no full inertial bias/delayed-state fusion, redundant-source arbitration, terrain estimator or aircraft-calibrated uncertainty model is established. |
 | Attitude and body-rate control | PX4 multicopter attitude and rate modules run reviewed feedback laws with parameterization, constraints, saturation handling, and extensive integration history. | The custom controller has quaternion attitude feedback, body-rate PID, limits, and anti-windup. | **Analogous subset.** Math-level tests do not establish equivalent dynamics, tuning, timing, actuator response, or disturbance rejection. |
 | Position, velocity, and altitude control | PX4 generates and tracks constrained trajectories through its multicopter position-control stack. | Shahbaz has position/velocity/altitude cascades, bounded local-NED targets, and a distinct ground-relative target whose terminal vertical feedback is range-only. | **Analogous subset.** No PX4 trajectory-generator parity, estimator coupling, or airframe-validated tuning. |
 | Control allocation | PX4 control allocation supports configured geometries, effectiveness matrices, failures, multiple actuator types, and output drivers. | `QuadXControlAllocator` maps thrust/torque to four PWM values using one Quad-X layout and reports saturation. | **Analogous subset.** No equivalent actuator-effectiveness model, motor-failure handling, dynamic allocation, ESC telemetry feedback, or supported output ecosystem. |

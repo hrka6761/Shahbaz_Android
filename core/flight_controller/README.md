@@ -18,8 +18,12 @@ the [flight-readiness matrix](../../docs/PX4_COMPATIBILITY_MATRIX.md) for the di
 | `src/main/kotlin/ir/hrka/shahbaz/flightcontroller/FlightController.kt` | `FlightController`, private default engine | Public create/step/reset facade plus command admission, arming state machine, health/failsafe orchestration, control dispatch, and output publication. |
 | `FlightControllerModels.kt` | Math/geo/sensor/board inputs, setpoint kinds, gains/config, state estimate, health/tracking, motor output, actuator actions, snapshots | Validated public data and configuration surface. Units are carried in names and constructor invariants. |
 | `FlightControlInternals.kt` | `StateEstimator`, `PositionController`, `AttitudeController`, `RateController`, `QuadXControlAllocator` | Lightweight estimation, cascaded feedback, PID/anti-windup, desaturation, and four-motor allocation. |
+| `SensorEstimation.kt` | `StateEstimationConfig`, `KinematicAxisFilter`, `AxisEstimate`, `SampleDerivative` | Explicit noise models, constant-velocity covariance prediction/correction, innovation rejection, and sample-time derivative filtering. |
+| `ControlTargetTracker.kt` | `ControlTargetTracker` | Confidence-bounded completion with distinct-observation dwell, release hysteresis, and reset on target changes. |
 | `AndroidPhoneSensorSource.kt` | `AndroidPhoneSensorSource`, `AndroidPhoneSensorFrame`, `AndroidPhoneSensorMounting` | Optional Android `SensorManager` adapter that converts a reviewed phone mounting into body-FRD observations. The caller owns its lifecycle. |
 | `src/test/kotlin/ir/hrka/shahbaz/flightcontroller/FlightControllerTest.kt` | Controller/estimator/allocation tests | Deterministic coverage of models, sensing, command admission, tracking, arming/failsafe, loop math, motor signs, and resets. |
+| `src/test/kotlin/ir/hrka/shahbaz/flightcontroller/SensorStabilityTest.kt` | Disturbance and timing regressions | Stationary noise, real motion, spikes, replay, timing uncertainty, derivative sampling, uncertainty floors, and settled target transitions. |
+| `src/test/kotlin/ir/hrka/shahbaz/flightcontroller/FlightNumericalBoundaryTest.kt` | Numerical boundary regressions | Finite control limits, scale-safe geometry, representable variances, initial clock/datum uncertainty, atomic filter rejection, and isolation of unused altitude sources. |
 
 Consumer-facing declarations use package `ir.hrka.shahbaz.flightcontroller`. The module exposes
 coroutines because `StateFlow` is public and uses `:core:flight_black_box` only as an implementation
@@ -206,7 +210,15 @@ progress above this boundary.
 - position, velocity, altitude, quaternion small-angle, and body-rate errors when applicable;
 - motor allocation saturation.
 
-Completion uses configurable tolerances. It is status only and never triggers another primitive.
+Completion uses configurable tolerances and uncertainty. A target must satisfy
+`absolute error + targetConfidenceMultiplier * estimated standard deviation <= tolerance`
+for at least `targetMinimumSettledSamples` distinct accepted observations spanning
+`targetSettlingTimeMillis` (defaults: 2-sigma, 3 samples, 750 ms). A repeated snapshot cannot earn
+settling time. Refreshing a command sequence with the same target preserves evidence; changing
+the target, losing health, saturation, or a measurement gap clears it. Once reached, the release
+boundary is `targetReleaseToleranceMultiplier` times the entry tolerance (default 1.5).
+Uncertainty never enlarges the allowed arrival radius. Heading-bearing primitives also require
+heading confidence. Status never selects another primitive.
 
 `FlightControllerHealth.issues` contains stable `FlightControllerHealthIssueCode` values plus human
 messages. It distinguishes timestamp regression/gap, missing/future/expired/out-of-order commands,
@@ -216,6 +228,10 @@ of exceptions.
 
 Constructors reject impossible numerical/domain values such as NaN vectors, a zero attitude
 quaternion target, invalid latitude/humidity, invalid PWM limits, or negative gains.
+Control time/rate limits and completion tolerances must be finite. Sensor-model standard
+deviations must square to finite, nonzero variances. Vector norms avoid intermediate square
+overflow/underflow, and quaternion/vector normalization scales large finite components before
+division so they retain their direction.
 
 ## Frames and Units
 
@@ -242,27 +258,81 @@ explicit `AndroidPhoneSensorMounting`; a wrong transform produces wrong control 
 
 ## State Estimation
 
-The current estimator intentionally makes limited claims:
+`TimedSensorValue` carries acquisition time, optional measurement standard deviation, and a
+conservative acquisition-clock uncertainty in nanoseconds. Missing standard deviation invokes an
+explicit assumption in `FlightControllerConfig.estimation`, never zero error. Provider GPS
+horizontal accuracy is supplied in metres; `GeoPoint.verticalAccuracyMeters` describes the
+separate vertical observation. Pressure standard deviation uses the pressure field's units and
+is propagated through the pressure-to-altitude derivative.
 
-- Android fused attitude is preferred. Fresh body acceleration/magnetic field provide a
-  tilt-compensated magnetic fallback. Each new gyro sample may propagate an existing attitude.
-- The first fresh MSL-altitude source captures the local altitude origin. Sources are considered in
-  this order: board altitude, board pressure/QNH, phone pressure/QNH, location altitude.
-- The first location captures the local horizontal origin. A short-distance equirectangular
-  conversion produces north/east meters.
-- Vertical and horizontal velocity are finite differences of new altitude/location samples with a
-  simple low-pass blend. The 10 ms control-loop period is not used as GPS/barometer sample time.
-- A fresh downward range is projected onto local vertical using the current attitude. Its
-  ground-relative vertical velocity is derived only from distinct sensor acquisition timestamps;
-  pressure altitude and pressure-derived vertical velocity are not mixed into that estimate.
-- Position/velocity targets remain unavailable until enough fresh measurements exist.
+Altitude, north, east, and downward-range height each use a two-state linear Kalman filter:
+position and velocity. The transition is constant velocity, with continuous white-acceleration
+process noise: `Q = q * [[dt^3/3, dt^2/2], [dt^2/2, dt]]`. Measurement covariance includes the
+reported/assumed sensor variance and motion error caused by uncertain acquisition time. The
+normalized innovation is gated against its predicted covariance; the covariance update uses
+Joseph form. Outliers, duplicates, and reordered observations do not refresh accepted evidence.
+An unrepresentable correction is rejected before accepted state/covariance is changed; an
+unrepresentable prediction is unavailable. Initial position covariance already includes clock
+uncertainty propagated through the configured initial velocity uncertainty, before a second
+observation can establish velocity.
+Process prediction spans the actual sample interval, including rejected observations. A gap
+invalidates velocity observability until another contiguous accepted observation arrives.
 
-This is not an EKF and does not estimate IMU bias, wind, terrain, optical flow, motor dynamics,
-battery sag, or GPS uncertainty. It does not integrate accelerometer data into inertial position.
-Phone location velocity is too noisy/slow for precision position flight, magnetic heading can be
-disturbed by the airframe/motors, and changing altitude sources may introduce offsets. A production
-aircraft requires calibrated sensors, a validated mounting, a substantially stronger estimator,
-airframe-specific tuning, and hardware-in-the-loop/flight testing.
+Positions are predicted to the current control-loop epoch; covariance grows with sample age.
+`*ObservedAtNanos` continues to identify contributing accepted measurements, not prediction time.
+After `age + retained acquisition-time uncertainty` exceeds that channel's budget, its published
+evidence timestamp becomes null. Internal central timestamps remain unchanged for deduplication.
+Full local position/velocity requires both independent horizontal and vertical budgets to pass;
+the longer GPS age limit cannot keep expired barometric state healthy.
+
+The first accepted geographic fix and first accepted altitude define immutable navigation
+origins. Their initial filtered uncertainty, including clock uncertainty, is retained in published position/altitude confidence;
+averaging later observations cannot erase a noisy initial datum. The origins are not currently
+bootstrapped from a stationary alignment window. Explicit systematic uncertainty floors remain
+even after many repeated measurements. Horizontal confidence is a conservative radial RMS
+bound from north/east variance plus origin variance; vertical confidence is separate.
+
+Altitude source selection is locked until reset. Priority is board pressure with the controller's
+immutable QNH, standalone board altitude, phone pressure, then location altitude. A display QNH
+change therefore cannot become a climb when raw board pressure is present. If the chosen source
+disappears, it expires; a different source cannot silently substitute an unrelated altitude datum.
+Only the selected source is evaluated after locking, so malformed unused fallback pressure cannot
+interrupt a healthy board-pressure estimate.
+
+Downward slant range is projected vertically only with a fresh, sufficiently aligned attitude and
+within the configured tilt cone. Range variance includes tilt and temporal alignment uncertainty.
+Terminal height/rate use their own range filter, with no pressure fusion. Invalid predicted
+nonpositive height cannot be used as valid landing height.
+
+Android fused attitude is required by default. A less-certain acceleration/magnetic fallback is
+available only through explicit `allowAccelerationMagneticFallback` configuration: raw specific
+force is not gravity during manoeuvres, and motor interference can invalidate magnetic heading. New
+gyro samples propagate attitude once, using actual uncovered sample time. Absolute observations
+and the predicted attitude are brought to a common bounded epoch before innovation gating and
+time-constant correction. Body-rate feedback uses a sample-rate-aware low-pass filter. Rejected
+absolute observations cannot be reconsidered on replay; gyro alone cannot renew absolute heading
+confidence indefinitely. Missing gyro intervals are not compressed into a smaller integration
+step. Loss of propagation beyond its temporal bounds requires a fresh admissible absolute
+observation; a gap beyond the bounded alignment horizon requires disarm/reset.
+
+`AndroidPhoneSensorSource` requests 5,000 us sampling (200 Hz), no batching, on a dedicated handler
+thread; actual Android delivery is not guaranteed. It preserves event timestamps, drops reordered
+per-sensor events, exports rotation-vector heading uncertainty when supplied, and revokes values
+when their accuracy becomes unreliable. The physical mounting and magnetic/true heading datum
+still require deliberate integration and calibration.
+
+Defaults are unvalidated noise assumptions, not measured sensor specifications: 0.5 m barometer,
+3 m per-axis GPS, 0.03 m range, with retained datum error and systematic floors. In particular,
+the existing 0.50 m position and 0.25 m altitude completion tolerances may be impossible to certify
+with these defaults. That blocks false success; filtering cannot manufacture sub-metre physical
+accuracy from a noisy phone fix. Characterize sensor noise and timing, provide calibrated models
+or better positioning hardware, and select justified mission tolerances before flight.
+
+This is not a full aircraft EKF. It does not estimate IMU bias, wind, terrain, optical flow, motor
+dynamics, or correlated pressure/GNSS drift, and does not integrate acceleration into inertial
+position. Covariance and innovation gates are only as reliable as the assumed sensor models.
+Airframe tuning, replay tests, hardware-in-the-loop validation, and controlled flight evidence
+remain necessary before claiming physical precision or flight readiness.
 
 ## Arming and Failsafe
 
@@ -313,6 +383,13 @@ Velocity and rate integrals have explicit limits. Integration that pushes a satu
 farther outward is blocked, and controller allocation saturation freezes integration on the next
 loop. Integrators and derivative history reset on disarm, failsafe, reset, and target-cascade type
 changes. Control `dt` is clamped to `0.125..20 ms` by default.
+
+Velocity and angular-rate derivatives use their own observation timestamps and a configured
+cutoff in hertz, not the faster loop interval. A held observation retains its derivative estimate;
+it is neither differentiated again nor replaced with a zero impulse. A gap resets derivative
+history. Translational proportional/integral feedback has a continuous noise band determined by
+estimated uncertainty, so small uncertain errors do not accumulate correction commands. Raw
+tracking error remains visible for confidence-bounded completion and diagnostics.
 
 Default gains are starting values only, not validated flight tuning.
 

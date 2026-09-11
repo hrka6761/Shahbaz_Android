@@ -38,6 +38,8 @@ The contract deliberately exposes only what the current point-to-point policy ne
 
 - finite `Vector3d`, `Quaterniond`, and `GeoPoint` value objects;
 - a controller-owned `LocalNavigationReference` and `VehicleStateEstimate` view;
+- nullable one-sigma uncertainty for horizontal position/velocity, pressure-relative altitude and
+  vertical velocity, and ground-relative height/vertical velocity;
 - arming/lifecycle state, health issues, and target-tracking feedback;
 - `PositionControlTarget` for ordinary local-NED flight;
 - `GroundRelativePositionControlTarget` for horizontal local-NED hold plus range-only terminal
@@ -47,6 +49,22 @@ The contract deliberately exposes only what the current point-to-point policy ne
 Constructors reject non-finite coordinates, invalid geographic bounds, negative timestamps and
 sequences, inconsistent navigation-reference timestamps, and invalid command deadlines. A command
 created with `FlightControlCommand.validFor` also rejects duration overflow.
+Vector/quaternion norms use scale-safe magnitude calculations; quaternion normalization scales
+finite components before division, preserving valid rotations even when their unnormalized
+magnitude exceeds the representable range. The geometry boundary tests cover these cases.
+
+The six estimate standard-deviation fields accept finite non-negative values. A null field means
+the uncertainty is unknown, not zero; adapters must not manufacture perfect accuracy for a missing
+quality field. Zero is useful for exact deterministic fixtures. Confidence-qualified flight
+decisions must fit uncertainty inside a fixed operational tolerance, rather than widen a target's
+tolerance as its measurements become less reliable.
+
+Every `...ObservedAtNanos` in the estimate identifies accepted source evidence in the host monotonic
+clock domain. Predicting or republishing a state does not update its observation timestamps.
+Rejected outliers, duplicate frames, and transport reception time cannot rejuvenate stale evidence.
+The mission uses these fields to require sustained distinct observations before phase changes and
+touchdown. Pressure altitude and the independent range-derived height/rate retain separate source
+timestamps and uncertainty so a landing cannot silently substitute one for the other.
 
 `GroundRelativePositionControlTarget` deliberately carries no local-NED or barometric altitude. Its
 horizontal vector must have `z == 0`, while `heightAboveGroundMeters` is the desired physical

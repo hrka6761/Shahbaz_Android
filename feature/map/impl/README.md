@@ -29,11 +29,13 @@ autopilot, controller, and interface-board flow.
   attachment, completion, failure, and timeout events in the flight black box.
 - Keep feature strings and accessibility descriptions with the feature.
 
-The requested location cadence is nominally 5 seconds with a 2-second fastest interval. The setup
-UI may retain a fix longer than the flight stack's default 1.5-second navigation freshness window;
-the original provider timestamp is therefore preserved and preflight/control must reject stale
-data rather than treating retained UI state as a new observation. This cadence mismatch is an
-explicit integration issue to resolve before any physical-flight work.
+Location requests use a 200 ms interval, a 100 ms minimum and no batching. One-shot cached fixes
+must be at most 1 s old; the acceptance policy also rejects observations older than 1.5 s,
+duplicates, regressing timestamps and future observations. Requested cadence is not guaranteed.
+`PhoneLocationFix` preserves horizontal accuracy and optional provider timestamp uncertainty.
+The UI's longer retention window does not certify flight freshness: preflight/control independently
+check the original observation and its uncertainty. See the
+[sensor stability design](../../../docs/SENSOR_ESTIMATION_AND_STABILITY.md).
 
 The host app remains responsible for requesting Android permission and opening system settings in response to callbacks.
 

@@ -66,6 +66,11 @@ diagnostic timeline.
 The recorder tracks latest produced, written, and durably persisted sequence numbers in health
 counters and sidecar metadata.
 
+Producer admission and terminal footer writes are serialized: completed or crashed sessions reject
+later events, and closing an engine twice is harmless. Metadata snapshots update atomically across
+producer and writer threads. Each metadata update writes the active-session sidecar once, preserving
+strict durability without a duplicate disk force.
+
 ## Crash And Recovery
 
 The module installs a global uncaught-exception handler, preserves the previous handler, writes the
@@ -75,6 +80,13 @@ handler.
 On the next process start, a previous `ACTIVE` metadata file is inspected. If the report ends with an
 incomplete line, the incomplete tail is truncated. The previous report then receives a `RECOVERY`
 event, a `REPORT END` footer, and metadata marked `ABNORMAL_TERMINATION`.
+Recovery scans complete event headers line by line; identifiers embedded in descriptions or details
+do not advance the recovered sequence, and report size does not require an equally large heap buffer.
+The previous crash handler still runs if persisting crash diagnostics fails.
+
+Report byte pagination finishes its final UTF-8 character, extending the requested window by at most
+three bytes. Consumers must use the returned byte offset; Persian text and emoji remain intact when
+joining successive chunks.
 
 ## Redaction
 

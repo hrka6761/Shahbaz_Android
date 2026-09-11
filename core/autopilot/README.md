@@ -35,6 +35,7 @@ Read the [project overview](../../README.md) for the full Android-to-board data 
 | `PointToPointAutopilot.kt` | `PointToPointAutopilot` and route helpers | Deterministic mission state machine, preflight/in-flight containment, command sequencing, local-NED route conversion, touchdown, and phase transitions. |
 | `MotionProfile.kt` | `SymmetricMotionProfile`, `LandingApproachDescentProfile` | Acceleration/speed-bounded takeoff, cruise, return, and approach trajectories. |
 | `GroundRangeLandingAid.kt` | `GroundRangeLandingAid`, `GroundRangeLandingDecision` | Freshness/quality/tilt/continuity/rate validation, terminal handover, range-loss hold, and range-only descent target progression. |
+| `SourceEvidenceDwell.kt` | `SourceEvidenceDwell` | Confirmation windows measured from advancing accepted sensor evidence; repeated snapshots, regressions, and unobserved gaps cannot provide elapsed settling time. |
 | `src/test/.../PointToPointAutopilotTest.kt` | Mission-policy tests | Static/live preflight, phases, targets, settling, timeout, abort/return, touchdown, failsafe, and emergency cases. |
 | `src/test/.../MotionProfileTest.kt` | Profile tests | Triangular/trapezoidal and landing-approach boundary behavior. |
 | `src/test/.../GroundRangeLandingAidTest.kt` | Landing-aid tests | Acquisition, consecutive samples, handover, rejection, loss, and recovery behavior. |
@@ -44,6 +45,9 @@ All public Kotlin declarations use package `ir.hrka.shahbaz.autopilot`. The modu
 implementation detail for geodesy. It must not depend on `:core:flight_controller`,
 `:core:hardware_connection`, a feature, or `:app`. The root `verifyFlightModuleIndependence` task
 guards the sibling flight-implementation edges.
+The immutable plan/configuration's static validation result is computed once per autopilot
+instance and reused in standby/start checks; live preflight and in-flight evidence are still
+evaluated on each update.
 
 ## Mission information
 
@@ -77,8 +81,17 @@ controller failsafe -----------------------> FAILED
 emergency request -------------------------> EMERGENCY_STOPPED
 ```
 
-Target completion must remain `REACHED` for `targetSettleMillis`; one noisy sample never advances
-the mission. Takeoff, cruise, return-climb, and return legs use rest-to-rest triangular or
+Target completion must remain `REACHED` for `targetSettleMillis` of advancing accepted position and
+velocity evidence. Repeating the same estimate on a faster control loop does not advance this
+clock. Missing/stale evidence, source-time regression, a source gap above the navigation freshness
+budget, or a control-loop gap above the command lifetime restarts confirmation. Horizontal evidence
+uses the GNSS freshness budget; vertical evidence has the separate
+`maximumAltitudeEstimateAgeMillis` budget. The controller owns confidence-qualified target
+entry/exit hysteresis and low-speed settling; the mission additionally requires the final profiled
+command to be acknowledged for the current phase. Once takeoff becomes cruise, small altitude
+fluctuations cannot change the phase back to takeoff.
+
+Takeoff, cruise, return-climb, and return legs use rest-to-rest triangular or
 trapezoidal profiles with configured acceleration and speed limits, velocity feed-forward, and
 smooth acceleration/deceleration. A trajectory setpoint may lead the measured aircraft by no more
 than `maximumTrajectoryLeadMeters`; if feedback shows the aircraft falling behind, feed-forward is
@@ -87,6 +100,15 @@ acceleration-bounded approach descent, using local/pressure altitude only while 
 has not yet established the terminal zone. Once range handover occurs, a separate ground-relative
 target is reduced no faster than `finalDescentRateMetersPerSecond` toward the calibrated landed
 sensor clearance.
+
+The return leg captures one bearing when return begins. GPS jitter near the origin therefore
+cannot continuously rotate the requested heading. Corridor supervision includes the configured
+confidence multiplier times horizontal position standard deviation inside the fixed corridor;
+unknown uncertainty or stale position cannot certify that the aircraft is inside it. Preflight
+origin checking includes the navigation accuracy radius, and timestamp uncertainty consumes the
+navigation freshness budget. Board ground-range clock uncertainty similarly consumes the range
+freshness budget in preflight and terminal acquisition, matching the controller's interpretation;
+a nominally recent timestamp with an excessive mapping error is not fresh flight evidence.
 
 These targets are followed by the flight controller's closed position, velocity, attitude, and
 rate loops, so bounded wind disturbance is corrected from measured state instead of by open-loop
@@ -97,7 +119,12 @@ a climb while already landing. Controller failure remains a terminal failure.
 
 Disarming requires a fresh `ON_GROUND` observation that occurred after an observed airborne state,
 accepted downward-range proximity, bounded horizontal position/speed, a range-derived safe
-vertical speed, and sustained confirmation time. Mission completion then waits for a newer, fresh
+vertical speed, and sustained confirmation time. The horizontal position/speed and ground
+height/speed confidence bounds must all fit inside their configured touchdown limits; uncertainty
+never increases a permissible landing radius or speed. Ground height and vertical speed come from
+the shared controller estimate, not a second finite difference of raw optical readings. Accepted
+source timestamps must remain fresh and advance across the confirmation window. Mission completion
+then waits for a newer, fresh
 board status confirming `actuatorArmed=false`; emitting a host-side Disarm action is not
 completion. Pressure altitude is deliberately not touchdown evidence.
 
@@ -107,10 +134,12 @@ Only the VL53L0X channel explicitly identified as `GROUND` is eligible for landi
 2 m value is a switching ceiling, not a promise that this optical sensor will acquire every surface
 at exactly 2.000 m. The policy switches on the first qualifying fresh reading whose vertically
 projected distance is `<= 2 m`; it never waits for floating-point equality. Acquisition arrests the
-descent target at the observed clearance. Three distinct, advancing, closely spaced accepted
+descent target at the first observed clearance and keeps that target fixed during acquisition,
+rather than moving it with each noisy optical reading. Three distinct, advancing, closely spaced accepted
 samples are then required before final descent starts. Validation covers sample age, the board's
 binary control-eligibility indication, vehicle tilt, timestamp order, continuity/jumps, and
-physically plausible range-derived vertical rate. It deliberately does not compare range with the
+physically plausible range changes. Its raw finite-difference velocity remains diagnostic only;
+touchdown uses the controller's estimated range velocity and uncertainty. It deliberately does not compare range with the
 barometric estimate.
 
 The handover is latched through touchdown. `GroundRelativePositionControlTarget` keeps horizontal
@@ -119,7 +148,20 @@ landing surface. Its vertical feedback and vertical-speed estimate come from the
 not pressure altitude. If the sensor becomes non-operational or an observation is missing, stale,
 out of order, implausible, or otherwise rejected, the landing state reports
 `HOLDING_FOR_VALID_RANGE` and stops advancing the descent; it does not continue a blind barometric
-landing.
+landing. A long source timestamp gap also freezes/rebases the descent schedule even if the caller
+never supplied an explicit missing frame during the outage. Recovered and trajectory-lead-limited
+samples suppress downward feed-forward; duplicate copies of the same sample preserve that decision.
+A recovered sample also clears diagnostic vertical velocity until another continuous observation
+arrives. Replaying an accepted acquisition with a smaller timestamp uncertainty cannot make it
+fresh again: validation retains at least its originally accepted clock bound.
+
+`VehicleStateEstimate` uncertainty is nullable for source compatibility, but null means unknown.
+The production mission cannot certify a corridor or touchdown from unknown uncertainty. Unit-test
+fixtures explicitly use zero standard deviation only where they represent exact simulated truth.
+The default numerical budgets are configurable aircraft-policy assumptions that need measured
+sensor noise, update-rate, mounting, and flight-dynamics validation; filtering does not improve the
+absolute accuracy of consumer GNSS or remove barometric drift. A precision requirement the sensors
+cannot substantiate must remain unmet.
 
 The default target floor is `touchdownGroundRangeMeters = 0.15 m`. This is not universal and must
 be calibrated to the physical distance from the sensor face to the landing surface when the landing

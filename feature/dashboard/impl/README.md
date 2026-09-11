@@ -11,6 +11,13 @@ and current non-flight-ready status.
 
 ## Responsibilities
 
+`FlightMissionRuntime` preserves GPS horizontal accuracy and acquisition-time uncertainty, board
+clock uncertainty for each sensor, and all six translational estimate standard deviations across
+the independent controller/policy contracts. Ground-range timing uncertainty also reaches the
+autopilot, so it cannot accept evidence the controller considers too old. Unknown quality remains
+unknown. Dashboard pressure altitude is a display conversion, not the controller estimate or
+touchdown evidence. See the [sensor stability design](../../../docs/SENSOR_ESTIMATION_AND_STABILITY.md).
+
 - Own one `HardwareConnection` and expose its strict Ready gate, typed telemetry, status, and
   recovery actions through immutable dashboard state.
 - Render the adaptive instrument cockpit, fixed endpoint route, phone orientation, external sensor
@@ -107,6 +114,11 @@ requests emergency stop; an asynchronous board NACK, missing ACK, or acknowledge
 the board link, which the next controller iteration treats as unsafe. Closing the runtime applies a
 disarm or emergency action appropriate to controller state, but never closes the borrowed board
 connection.
+
+Transport exceptions are converted into explicit actuator failures, including exceptions raised
+while attempting emergency containment. Runtime close releases its owned phone sources and scope
+in a `finally` block even if transport fails; it remains idempotent. These paths have dedicated
+regressions in `FlightMissionRuntimeTest` and do not imply that a failed USB link delivered a stop.
 
 The same boundary adapts only the board's Ground-role rangefinder into terminal landing input. It
 passes the independently mapped observation timestamp and distance to both engines, and passes the

@@ -21,7 +21,8 @@ Start with the [project overview](../../../README.md) and the
 | Path | Main declarations | Role |
 | --- | --- | --- |
 | `src/main/kotlin/ir/hrka/shahbaz/feature/reports/ReportsScreen.kt` | `ReportsScreen` | Material 3 list, status cards, selection mode, deletion controls, messages, refresh, and back handling. |
-| `src/main/kotlin/ir/hrka/shahbaz/feature/reports/ReportsViewModel.kt` | `ReportsViewModel`, `ReportsUiState`, `FbbReportDetails.isActiveReport` | Loads reports, owns selection state, rejects active-session deletion, invokes storage deletion, and exposes `StateFlow`. |
+| `src/main/kotlin/ir/hrka/shahbaz/feature/reports/ReportsViewModel.kt` | `ReportsViewModel`, `ReportsUiState`, `FbbReportDetails.isActiveReport` | Android lifecycle/IO adapter, storage mutation audit, and public screen contract. |
+| `src/main/kotlin/ir/hrka/shahbaz/feature/reports/ReportsPresenter.kt` | `ReportsPresenter`, `ReportsDataSource` | Testable selection, latest-refresh cancellation, serialized deletion/reload, and visible failure handling. |
 | `build.gradle.kts` | Android-library configuration | Enables Compose and depends on `:core:flight_black_box`. |
 
 The Android namespace is `ir.hrka.shahbaz.feature.reports.impl`; consumer-facing Kotlin types use
@@ -43,9 +44,12 @@ FlightBlackBoxReports.getAllReportDetails()
        +-> deleteReports(selectedSessionIds)
 ```
 
-Selection is reconciled after every refresh so IDs for reports that disappeared are removed.
-`deleteSelectedReports()` performs storage work on the IO dispatcher, writes an IMPORTANT audit
-event, clears selection, refreshes the list, and exposes a snackbar message.
+Selection is reconciled after every refresh so IDs for reports that disappeared or became active
+are removed. `deleteSelectedReports()` cancels stale refreshes, serializes the mutation with reads,
+and reloads storage even after a partially failed batch. Repeated delete taps do not duplicate a
+pending mutation, and refresh taps during deletion share its final reload. The IO adapter writes
+an IMPORTANT audit event before cancellable result delivery. Failures release the busy state and
+expose a snackbar message; a failed post-deletion reload clears potentially deleted list entries.
 
 ## Dependencies and boundaries
 
@@ -66,6 +70,7 @@ All current UI copy is declared in Kotlin, and the module owns no XML resources 
   :feature:reports:impl:lintDebug :feature:reports:impl:assembleDebug --no-daemon
 ```
 
-There are currently no feature-local test sources. Manually verify empty/loading states, refresh,
-opening details, selection/back behavior, batch deletion, and the rule that the active report can
-never be selected. Core report-storage behavior is covered by `:core:flight_black_box` tests.
+`ReportsPresenterTest` covers refresh failure/retry, cancelled late reads and exceptions, selection
+rules, serialized reads/deletion, repeated taps, partial batch failure, and failed reload cleanup
+with controlled coroutine scheduling. Manually verify Compose rendering, opening details, and
+back navigation. Core report-storage behavior is covered by `:core:flight_black_box` tests.

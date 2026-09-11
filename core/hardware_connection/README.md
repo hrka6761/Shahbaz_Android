@@ -1,5 +1,24 @@
 # `:core:hardware_connection`
 
+Sensor timing is part of the public contract: `SensorSample.timestampUncertaintyNanos` retains a
+nonnegative combined timing bound in addition to acquisition and receipt times. TimeSync accounts
+for unknown transport asymmetry using the full round trip minus board processing, adds a configured
+`HardwareConnectionConfig.relativeClockDriftPartsPerMillion` (default 100 ppm), and includes
+millisecond quantization. These are
+model assumptions requiring hardware validation, not sensor covariance received over v2.
+Generic sensor field 8 is unsigned acquisition half-window microseconds. `TelemetryStore` validates
+its uniqueness/type and adds it to clock uncertainty with overflow saturation. Unsigned
+`0xFFFFFFFF` denotes an unbounded interval and maps to `Long.MAX_VALUE`. Legacy samples
+without field 8 retain display values but have `Long.MAX_VALUE` timing uncertainty and cannot enter
+flight estimation. Deploy the updated app and firmware together; older clients reject extended
+field sets. The v2 framing and command formats are unchanged.
+`TelemetryStore` rejects non-advancing per-sensor device time and regressing mapped host time even
+with a newer packet sequence. The last good sample retains its original age; mapping ties within
+one host millisecond are allowed when device microseconds advance, but controller deduplication
+conservatively treats equal mapped timestamps as one observation. Session reset clears this history.
+The library validates raw observations; filtering belongs to the flight controller. See the
+[sensor stability design](../../docs/SENSOR_ESTIMATION_AND_STABILITY.md).
+
 A standalone, UI-free Android USB-host library for the companion
 `shahbaz_interface_board`. It discovers only the board's native TinyUSB CDC identity
 (`VID 0x303A`, `PID 0x4001`), owns USB permission and attach/detach handling, performs Shahbaz
@@ -145,6 +164,11 @@ instead of being made to look fresh after queue delay. Ordinary queued submissio
 have hard bounds; Disarm and EmergencyStop have independent reserved/coalesced slots. Every sent
 actuator command must receive its exact ACK. A NACK, ACK timeout, or pending-window saturation fails
 and safety-closes the link, making the loss visible through `BoardConnectionState.Failed`.
+
+Motor and servo batches are snapshotted before asynchronous dispatch. Queued requests retain their
+original USB attachment generation; stop, close, or reconnect revokes them before encoding. The
+dispatcher rechecks readiness, channel bounds, and motor-generation age so queue delay cannot grant
+old output a new session token or bypass a changed board capability.
 
 The coherent motor-generation request is `MotorFrameCommand` (`0x8014`, critical priority). After
 the eight-byte session token, its fixed application payload is:

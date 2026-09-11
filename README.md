@@ -80,6 +80,16 @@ Takeoff and cruise use acceleration-bounded triangular or trapezoidal motion pro
 settling, velocity feed-forward, and a bounded trajectory lead. The cruise segment is a direct line
 in the controller's local North-East-Down frame. It is not waypoint routing around obstacles.
 
+Sensor stability and its full source/consumer inventory are documented in
+[Sensor estimation, uncertainty, and flight stability](docs/SENSOR_ESTIMATION_AND_STABILITY.md).
+The controller uses configurable covariance filters for position, altitude and ground range,
+measurement-time derivatives, and uncertainty-qualified target tracking. Mission settling requires
+advancing accepted observations; repeated snapshots and observation gaps do not prove settling.
+Uncertainty can prevent arrival confirmation when requested precision exceeds sensor capability.
+
+The follow-up [engineering review and regression coverage](docs/PROJECT_REVIEW.md) records
+numerical, lifecycle, USB, logging and report-viewer corrections and the full verification scope.
+
 During landing, pressure/local altitude guides only the approach above the terminal sensor zone.
 The first sustained set of fresh, valid downward VL53L0X observations at or below the configured
 2 m ceiling transfers vertical control to a distinct ground-relative target. From that handover
@@ -169,9 +179,9 @@ One serialized `FlightMissionRuntime` iteration deliberately runs in this order:
 
 The loop is serialized with `Dispatchers.Default.limitedParallelism(1)` and defaults to a 10 ms
 period. This deterministic call order is useful for tests, but an Android coroutine dispatcher is
-not a hard-real-time flight runtime. The current location request cadence (nominally 5 s, fastest
-2 s) is also longer than the default 1.5 s navigation/controller freshness windows; that mismatch
-must be redesigned or validated before any future physical integration.
+not a hard-real-time flight runtime. Location now requests 200 ms updates (100 ms minimum) without
+batching, within the default 1.5 s navigation/controller freshness window. This is a request, not
+a measured or guaranteed receiver rate; late, repeated, regressing and future fixes are rejected.
 
 ## Android and interface-board protocol
 
@@ -195,7 +205,12 @@ exact USB device -> Android permission -> CDC open -> TimeSync/token -> DeviceIn
 
 Sensor observations preserve both USB receipt time and the board timestamp mapped into Android's
 monotonic clock. Freshness uses observation time, not receipt time, so delayed data cannot be made
-new merely by arriving late.
+new merely by arriving late. Samples also preserve a clock-uncertainty bound derived from TimeSync
+round trip, assumed clock drift and timestamp quantization. Per-sensor device time must advance
+even when packet sequences advance; uncertainty is propagated through the flight adapters.
+The updated firmware also reports each acquisition-window half-width in generic sensor field 8.
+Android adds it to clock uncertainty; older telemetry without it remains visible but cannot supply
+flight timing evidence. Update the Android app and board firmware together for this extension.
 
 The board's safe default profile uses an ESP32-S3 N16R8, SHT30 at `0x44`, MS5611 at `0x77`, shared
 I2C on GPIO8/GPIO9 at 400 kHz, and native USB on GPIO19/GPIO20. Four VL53L0X sensors are optional:
@@ -323,7 +338,7 @@ complete public surface, invariants, usage, and focused tests.
 | Shared mission values | `core/model/.../GeoCoordinate.kt` validates WGS-84 bounds. `FlightPlan.kt` validates fixed endpoints and positive cruise height. `core/domain/.../GeoMath.kt` and `GeoCoordinateFormatter.kt` own calculations and text conversion. |
 | Autonomous policy | `core/autopilot/.../AutopilotModels.kt` is the public requests/config/input/output/snapshot API. `PointToPointAutopilot.kt` is the state machine. `MotionProfile.kt` generates bounded profiles. `GroundRangeLandingAid.kt` validates and latches terminal range control. |
 | Neutral contracts | `core/flight_contracts/.../FlightContracts.kt` defines finite vectors/quaternions, local reference/state feedback, position and ground-relative targets, bounded commands, lifecycle, health, and tracking values. |
-| Feedback control | `core/flight_controller/.../FlightControllerModels.kt` is the public model/config/action surface. `FlightController.kt` exposes and implements synchronous stepping. `FlightControlInternals.kt` contains estimation, control cascades, PID/anti-windup, and Quad-X allocation. `AndroidPhoneSensorSource.kt` adapts Android rotation/rate sensors. |
+| Feedback control | `core/flight_controller/.../FlightControllerModels.kt` is the public model/config/action surface. `FlightController.kt` exposes synchronous stepping. `FlightControlInternals.kt` contains estimation, control cascades, PID/anti-windup, and Quad-X allocation. `SensorEstimation.kt` owns noise models, covariance filters and sample-time derivatives; `ControlTargetTracker.kt` owns confidence, dwell and hysteresis. `AndroidPhoneSensorSource.kt` adapts Android sensors. |
 | Board link | `core/hardware_connection/.../HardwareConnection.kt` is the public facade; `BoardModels.kt` is its typed public contract. `internal/protocol/WireProtocol.kt` and `BoardProtocolSession.kt` own codecs/session/dispatch. `internal/usb/AndroidUsbCdcTransport.kt` owns Android USB. The remaining internal policies validate permission, receivers, handshake, maintenance, device identity, actuator commands, motor frames, and telemetry. |
 | Diagnostics | `core/flight_black_box/.../FlightBlackBox.kt`, `FlightBlackBoxModels.kt`, and `FlightBlackBoxConfiguration.kt` form the public API. `internal/FbbEngine.kt`, `FbbStorage.kt`, `FbbFormatter.kt`, `FbbRedactor.kt`, and `FbbReportFileWriter.kt` implement recording, recovery, formatting, privacy, and durability. |
 | Diagnostics UI | `SettingsScreen/ViewModel`, `ReportsScreen/ViewModel`, and `ReportDetailsScreen/ViewModel` are thin lifecycle/Compose layers over `FlightBlackBoxReports`; report details also owns the scoped `FileProvider` manifest and XML path. |
