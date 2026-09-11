@@ -164,8 +164,101 @@ class FbbEngineTest {
             values
         }
         assertEquals((1..201).toList(), sequences)
+        val persisted = requireNotNull(storage.readActiveMetadata())
+        assertEquals(201L, persisted.latestProducedSequence)
+        assertEquals(201L, persisted.latestWrittenSequence)
+        assertEquals(201L, persisted.latestDurableSequence)
 
         engine.close()
+    }
+
+    @Test
+    fun completedSessionRejectsFurtherEventsAndCloseIsIdempotent() {
+        val storage = newStorage()
+        val engine = startEngine(storage)
+        engine.record(FbbEvent(type = FbbEventType.APP, description = "before completion"))
+        engine.completeSession()
+        val file = storage.listDescriptors(null).single().file
+        val completed = file.readText()
+
+        assertNull(engine.record(FbbEvent(type = FbbEventType.APP, description = "after completion")))
+        engine.completeSession()
+        engine.close()
+        engine.close()
+
+        assertEquals(completed, file.readText())
+        assertEquals(FbbReportStatus.COMPLETED, storage.readActiveMetadata()?.status)
+        assertEquals(2L, engine.health().latestProducedSequence)
+        assertEquals(0L, engine.health().writerFailures)
+    }
+
+    @Test
+    fun crashFooterIsTerminalAndCompletionCannotOverwriteCrashStatus() {
+        val storage = newStorage()
+        val engine = startEngine(storage)
+        engine.recordCrashSynchronously(Thread.currentThread(), IllegalStateException("test crash"))
+        val file = storage.listDescriptors(null).single().file
+        val crashed = file.readText()
+
+        assertNull(engine.record(FbbEvent(type = FbbEventType.APP, description = "after crash")))
+        engine.completeSession()
+        engine.close()
+
+        assertEquals(crashed, file.readText())
+        assertTrue(crashed.contains("REPORT END | status=CRASHED"))
+        assertEquals(FbbReportStatus.CRASHED, storage.readActiveMetadata()?.status)
+        assertEquals(2L, engine.health().latestDurableSequence)
+        assertEquals(0L, engine.health().writerFailures)
+    }
+
+    @Test
+    fun recoveryUsesCommittedEventIdsRatherThanIdentifiersInDescriptionsOrDetails() {
+        val storage = newStorage()
+        val first = startEngine(storage)
+        first.record(FbbEvent(
+            type = FbbEventType.APP,
+            description = "External text mentions E999999 and E99999999999999999999999999",
+            detail = "Reference E888888 is not an event header",
+        ))
+        val file = storage.listDescriptors(first.activeSessionId).single().file
+        first.close()
+
+        val second = startEngine(storage)
+        try {
+            val recovered = file.readText()
+            assertTrue(recovered.contains("E000003 RECOVERY"))
+            assertTrue(recovered.contains("latestEvent=E000003"))
+            assertEquals(FbbReportStatus.ABNORMAL_TERMINATION,
+                storage.listDescriptors(second.activeSessionId).first { it.file == file }.status)
+        } finally {
+            second.close()
+        }
+    }
+
+    @Test
+    fun byteChunkPaginationPreservesPersianAndEmojiAcrossEveryBoundary() {
+        val storage = newStorage()
+        val engine = startEngine(storage)
+        engine.record(FbbEvent(type = FbbEventType.APP, description = "پرواز 🚁 به مقصد ✅"))
+        engine.completeSession()
+        engine.close()
+        val reports = FlightBlackBoxReports(storage, activeSessionId = null)
+        val expected = requireNotNull(reports.getReportFile(engine.activeSessionId)).readText(Charsets.UTF_8)
+
+        for (size in 1..7) {
+            val actual = StringBuilder()
+            var offset = 0L
+            while (true) {
+                val chunk = requireNotNull(reports.readReportChunk(engine.activeSessionId, offset, size))
+                actual.append(chunk.text)
+                if (chunk.endOfFile) break
+                val next = requireNotNull(chunk.nextOffsetBytes)
+                assertTrue(next > offset)
+                assertTrue(next - offset <= size + 3L)
+                offset = next
+            }
+            assertEquals("UTF-8 with byte window $size", expected, actual.toString())
+        }
     }
 
     /**

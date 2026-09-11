@@ -93,14 +93,7 @@ fun ReportDetailsScreen(
         val pendingSessionId = pendingExportSessionId
         pendingExportSessionId = null
         if (destination == null || pendingSessionId == null) return@rememberLauncherForActivityResult
-        val report = viewModel.reportFile(pendingSessionId)
-        if (report == null) {
-            viewModel.showMessage("Report file is no longer available")
-            return@rememberLauncherForActivityResult
-        }
-        runCatching { exportReport(context, report, destination) }
-            .onSuccess { viewModel.showMessage("Report exported") }
-            .onFailure { viewModel.showMessage("Report export failed") }
+        viewModel.exportReport(pendingSessionId, destination)
     }
 
     LaunchedEffect(sessionId) {
@@ -293,7 +286,7 @@ private fun ReportViewer(
             value = state.searchQuery,
             onValueChange = onSearch,
             modifier = Modifier.fillMaxWidth(),
-            label = { Text("Search loaded report") },
+            label = { Text("Search report") },
             leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
             singleLine = true,
         )
@@ -321,7 +314,7 @@ private fun ReportViewer(
             }
             Button(
                 onClick = onLoadMore,
-                enabled = state.nextReportOffsetBytes != null,
+                enabled = state.nextReportOffsetBytes != null && !state.loadingText,
             ) {
                 Text("Load More")
             }
@@ -437,19 +430,6 @@ private fun shareReport(context: Context, file: File) {
         .putExtra(Intent.EXTRA_SUBJECT, file.name)
         .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     context.startActivity(Intent.createChooser(intent, "Share flight black box report"))
-}
-
-/**
- * Runs the exportReport operation.
- */
-private fun exportReport(context: Context, source: File, destination: Uri) {
-    val output = context.contentResolver.openOutputStream(destination)
-        ?: error("Could not open destination")
-    output.use { destinationStream ->
-        source.inputStream().use { sourceStream ->
-            sourceStream.copyTo(destinationStream)
-        }
-    }
 }
 
 /**

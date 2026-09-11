@@ -103,7 +103,6 @@ internal class FbbStorage private constructor(private val rootDir: File) {
             latestDurableSequence = 0L,
         )
         writeSessionMetadata(metadata)
-        writeActiveMetadata(metadata)
         return metadata
     }
 
@@ -128,8 +127,8 @@ internal class FbbStorage private constructor(private val rootDir: File) {
      * Runs the updateActiveMetadata operation.
      */
     fun updateActiveMetadata(metadata: FbbSessionMetadata) {
+        // writeSessionMetadata already updates the active pointer when this is its session.
         writeSessionMetadata(metadata)
-        if (metadata.status == FbbReportStatus.ACTIVE) writeActiveMetadata(metadata)
     }
 
     /**
@@ -181,14 +180,16 @@ internal class FbbStorage private constructor(private val rootDir: File) {
             return FbbRecoveryInspection(latestSequence = 0L, truncatedIncompleteTail = false)
         }
         val truncated = truncateIncompleteTail(report)
-        val latestSequence = EventIdPattern.matcher(report.readText(Charsets.UTF_8))
-            .let { matcher ->
-                var latest = 0L
-                while (matcher.find()) {
-                    latest = maxOf(latest, matcher.group(1)?.toLong() ?: 0L)
+        val latestSequence = report.bufferedReader(Charsets.UTF_8).useLines { lines ->
+            var latest = 0L
+            lines.forEach { line ->
+                val matcher = EventIdPattern.matcher(line)
+                if (matcher.find()) {
+                    latest = maxOf(latest, matcher.group(1)?.toLongOrNull() ?: 0L)
                 }
-                latest
             }
+            latest
+        }
         return FbbRecoveryInspection(latestSequence, truncated)
     }
 
@@ -363,7 +364,8 @@ internal class FbbStorage private constructor(private val rootDir: File) {
     }
 
     companion object {
-        private val EventIdPattern = Pattern.compile("\\bE(\\d{6,})\\b")
+        // IDs mentioned in descriptions/details are not committed event records.
+        private val EventIdPattern = Pattern.compile("^\\[\\+\\d+:\\d{2}:\\d{2}\\.\\d{3}] E(\\d{6,}) [A-Z_]+ \\| .* #END$")
 
         /**
          * Runs the fromFilesDir operation.

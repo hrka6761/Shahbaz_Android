@@ -50,6 +50,30 @@ import org.junit.Test
 /** Focused verification of the dashboard composition boundary and its safety escalation. */
 class FlightMissionRuntimeTest {
     @Test
+    fun `policy adapter preserves all translational uncertainty and expired evidence`() {
+        val estimate = ir.hrka.shahbaz.flightcontroller.VehicleStateEstimate(
+            altitudeStandardDeviationMeters = 0.1,
+            verticalVelocityStandardDeviationMetersPerSecond = 0.2,
+            horizontalPositionStandardDeviationMeters = 0.3,
+            horizontalVelocityStandardDeviationMetersPerSecond = 0.4,
+            groundRangeStandardDeviationMeters = 0.05,
+            groundRelativeVerticalVelocityStandardDeviationMetersPerSecond = 0.06,
+            altitudeObservedAtNanos = null,
+            groundRangeObservedAtNanos = 123L,
+        )
+        val mapped = FlightControllerSnapshot(estimate = estimate).toAutopilotControllerSnapshot().estimate
+        assertEquals(0.1, mapped.altitudeStandardDeviationMeters)
+        assertEquals(0.2, mapped.verticalVelocityStandardDeviationMetersPerSecond)
+        assertEquals(0.3, mapped.horizontalPositionStandardDeviationMeters)
+        assertEquals(0.4, mapped.horizontalVelocityStandardDeviationMetersPerSecond)
+        assertEquals(0.05, mapped.groundRangeStandardDeviationMeters)
+        assertEquals(0.06, mapped.groundRelativeVerticalVelocityStandardDeviationMetersPerSecond)
+        assertNull(mapped.altitudeObservedAtNanos)
+        assertEquals(123L, mapped.groundRangeObservedAtNanos)
+        assertNull(FlightControllerSnapshot().toAutopilotControllerSnapshot().estimate.altitudeStandardDeviationMeters)
+    }
+
+    @Test
     fun `hardware sink preserves action mapping motor order and generation timestamp`() {
         val port = RecordingPort()
         val sink = HardwareConnectionActuatorSink(port)
@@ -102,6 +126,7 @@ class FlightMissionRuntimeTest {
                     ),
                     receivedAtMillis = 120L,
                     observedAtMillis = 95L,
+                    timestampUncertaintyNanos = 6_000_000L,
                 ),
             ),
             deviceStatus = BoardDeviceStatus(
@@ -124,12 +149,17 @@ class FlightMissionRuntimeTest {
                     coordinate = coordinate,
                     horizontalAccuracyMeters = 2.0,
                     observedAtNanos = 100_000_000L,
+                    timestampUncertaintyNanos = 20_000L,
                 ),
                 navigationAltitudeAboveMeanSeaLevelMeters = 1_040.0,
             ),
         )
 
         assertEquals(100_000_000L, input.phone.location?.timestampNanos)
+        assertEquals(2.0, input.phone.location?.standardDeviation)
+        assertEquals(20_000L, input.phone.location?.timestampUncertaintyNanos)
+        assertEquals(6_000_000L, input.external.pressurePascal?.timestampUncertaintyNanos)
+        assertEquals(6_000_000L, input.external.altitudeAboveMeanSeaLevelMeters?.timestampUncertaintyNanos)
         assertEquals(1_040.0, input.phone.location?.value?.altitudeAboveMeanSeaLevelMeters)
         assertEquals(90_000_000L, input.external.temperatureCelsius?.timestampNanos)
         assertEquals(95_000_000L, input.external.pressurePascal?.timestampNanos)
@@ -164,6 +194,7 @@ class FlightMissionRuntimeTest {
                     groundValue,
                     receivedAtMillis = 456L,
                     observedAtMillis = 123L,
+                    timestampUncertaintyNanos = 8_000_000L,
                 ),
             ),
             upRange = SensorState.Available(
@@ -180,6 +211,7 @@ class FlightMissionRuntimeTest {
         assertEquals(1.234, live?.distanceMeters)
         assertEquals(87, live?.signalQualityPercent)
         assertEquals(123_000_000L, live?.observedAtNanos)
+        assertEquals(8_000_000L, live?.timestampUncertaintyNanos)
 
         val stale = BoardTelemetrySnapshot(
             groundRange = SensorState.Stale(
@@ -312,13 +344,68 @@ class FlightMissionRuntimeTest {
         runtime.close()
     }
 
+    @Test
+    fun `close releases owned sensors even when the actuator transport throws`() {
+        val phone = FakePhoneSource()
+        val runtime = runtime(RecordingAutopilot(), RecordingController(),
+            sink = FlightActuatorSink { error("Transport closed") }, phone = phone)
+
+        runtime.close()
+        runtime.close()
+
+        assertEquals(1, phone.closeCalls)
+        assertFalse(runtime.state.value.running)
+        assertFalse(runtime.prepare())
+        assertFalse(runtime.emergencyStop())
+        assertEquals(BoardActuatorRejection.INTERNAL_ERROR, runtime.state.value.actuatorFailure?.reason)
+    }
+
+    @Test
+    fun `emergency transport exception becomes a latched failure instead of escaping to UI`() {
+        val runtime = runtime(RecordingAutopilot(), RecordingController(),
+            sink = FlightActuatorSink { error("USB write failed") })
+
+        assertTrue(runtime.emergencyStop())
+        assertEquals(FlightMissionRuntimeFailureCode.ACTUATOR_COMMAND_REJECTED,
+            runtime.state.value.failure?.code)
+        assertEquals(AutopilotPhase.EMERGENCY_STOPPED, runtime.state.value.autopilot.phase)
+        runtime.close()
+    }
+
+    @Test
+    fun `failed loop remains contained when emergency transport also throws`() {
+        val runtime = runtime(ThrowingAutopilot(), RecordingController(),
+            sink = FlightActuatorSink { error("USB write failed") })
+
+        assertTrue(runtime.prepare())
+        assertFalse(runtime.state.value.running)
+        assertEquals(FlightMissionRuntimeFailureCode.CONTROL_LOOP_FAILED,
+            runtime.state.value.failure?.code)
+        assertEquals(BoardActuatorRejection.INTERNAL_ERROR, runtime.state.value.actuatorFailure?.reason)
+        assertFalse(runtime.prepare())
+        runtime.close()
+    }
+
+    @Test
+    fun `transport exception stops the action batch and attempts emergency only once`() {
+        val actions = mutableListOf<FlightControllerActuatorAction>()
+        val runtime = runtime(RecordingAutopilot(),
+            RecordingController(listOf(FlightControllerActuatorAction.Arm, FlightControllerActuatorAction.Disarm)),
+            sink = FlightActuatorSink { action -> actions += action; error("USB write failed") })
+
+        assertTrue(runtime.runSingleIterationForTest())
+        assertEquals(listOf(FlightControllerActuatorAction.Arm, FlightControllerActuatorAction.EmergencyStop), actions)
+        runtime.close()
+    }
+
     private fun runtime(
         autopilot: Autopilot,
         controller: RecordingController,
         sink: FlightActuatorSink = RecordingSink(),
+        phone: FlightPhoneSensorSource = FakePhoneSource(),
     ): FlightMissionRuntime = FlightMissionRuntime(
         inputs = MutableStateFlow(FlightMissionInputs()),
-        phoneSensorSource = FakePhoneSource(),
+        phoneSensorSource = phone,
         boardStateSource = FakeBoardSource(),
         flightController = controller,
         autopilot = autopilot,
@@ -337,9 +424,10 @@ class FlightMissionRuntimeTest {
     }
 
     private class FakePhoneSource : FlightPhoneSensorSource {
+        var closeCalls = 0
         override val frame = MutableStateFlow(AndroidPhoneSensorFrame(0L, PhoneSensorSnapshot()))
         override fun start() = Unit
-        override fun close() = Unit
+        override fun close() { closeCalls++ }
     }
 
     private class FakeBoardSource : FlightBoardStateSource {
@@ -487,6 +575,7 @@ class FlightMissionRuntimeTest {
             value: T,
             receivedAtMillis: Long,
             observedAtMillis: Long = receivedAtMillis,
+            timestampUncertaintyNanos: Long = 0L,
         ) = SensorSample(
             value = value,
             sequence = 1L,
@@ -500,6 +589,7 @@ class FlightMissionRuntimeTest {
                 rawHealthFlags = 0L,
             ),
             observedAtElapsedRealtimeMillis = observedAtMillis,
+            timestampUncertaintyNanos = timestampUncertaintyNanos,
         )
     }
 }

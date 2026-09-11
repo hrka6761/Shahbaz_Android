@@ -215,9 +215,7 @@ class FlightBlackBoxReports internal constructor(
         )
     }
 
-    /**
-     * Runs the readReportChunk operation.
-     */
+    /** Reads a byte window, extending by at most three bytes to finish its last UTF-8 character. */
     fun readReportChunk(
         sessionId: String,
         offsetBytes: Long = 0L,
@@ -240,18 +238,45 @@ class FlightBlackBoxReports internal constructor(
         }
 
         val readSize = minOf(maxBytes.toLong(), fileSize - offsetBytes).toInt()
-        val bytes = ByteArray(readSize)
+        val bytes = ByteArray(readSize + 3)
+        var bytesRead = readSize
         RandomAccessFile(report, "r").use { file ->
             file.seek(offsetBytes)
-            file.readFully(bytes)
+            file.readFully(bytes, 0, readSize)
+            var leadingByteIndex = readSize - 1
+            while (leadingByteIndex >= 0 &&
+                readSize - leadingByteIndex <= 4 &&
+                bytes[leadingByteIndex].toInt() and 0xC0 == 0x80
+            ) leadingByteIndex--
+            if (leadingByteIndex >= 0) {
+                val first = bytes[leadingByteIndex].toInt() and 0xFF
+                val characterBytes = when (first) {
+                    in 0xC2..0xDF -> 2
+                    in 0xE0..0xEF -> 3
+                    in 0xF0..0xF4 -> 4
+                    else -> 1
+                }
+                val missing = (characterBytes - (readSize - leadingByteIndex)).coerceAtLeast(0)
+                repeat(missing) {
+                    if (offsetBytes + bytesRead < fileSize) {
+                        val next = file.read()
+                        if (next >= 0 && next and 0xC0 == 0x80) {
+                            bytes[bytesRead++] = next.toByte()
+                        } else {
+                            // A malformed next byte belongs to the next chunk, not this character.
+                            file.seek(offsetBytes + bytesRead)
+                        }
+                    }
+                }
+            }
         }
-        val nextOffset = offsetBytes + readSize
+        val nextOffset = offsetBytes + bytesRead
         return FbbReportTextChunk(
             sessionId = sessionId,
             startOffsetBytes = offsetBytes,
             nextOffsetBytes = if (nextOffset < fileSize) nextOffset else null,
             endOfFile = nextOffset >= fileSize,
-            text = bytes.toString(Charsets.UTF_8),
+            text = String(bytes, 0, bytesRead, Charsets.UTF_8),
         )
     }
 

@@ -54,6 +54,7 @@ internal class FbbEngine private constructor(
      * Exposes the recordLock value.
      */
     private val recordLock = Any()
+    private val metadataLock = Any()
     /**
      * Exposes the queueAccessLock value.
      */
@@ -66,6 +67,7 @@ internal class FbbEngine private constructor(
      * Exposes the running value.
      */
     private val running = AtomicBoolean(true)
+    private val closed = AtomicBoolean(false)
     /**
      * Exposes the footerWritten value.
      */
@@ -138,6 +140,8 @@ internal class FbbEngine private constructor(
     fun record(event: FbbEvent): FbbEventRef? {
         if (!running.get()) return null
         val pending = synchronized(recordLock) {
+            // Completion/close may have won while this producer waited for admission.
+            if (!running.get()) return null
             val sequence = latestProducedSequence.incrementAndGet()
             val eventId = FbbFormatter.formatEventId(sequence)
             updateMetadata { copy(latestProducedSequence = sequence) }
@@ -187,6 +191,7 @@ internal class FbbEngine private constructor(
     fun recordCrashSynchronously(thread: Thread, error: Throwable) {
         if (!running.get()) return
         synchronized(recordLock) {
+            if (!running.compareAndSet(true, false)) return
             synchronized(queueAccessLock) {
                 synchronized(writerProcessingLock) {
                     drainQueueSynchronouslyLocked()
@@ -214,8 +219,8 @@ internal class FbbEngine private constructor(
                         copy(
                             status = FbbReportStatus.CRASHED,
                             latestProducedSequence = sequence,
-                            latestWrittenSequence = sequence,
-                            latestDurableSequence = sequence,
+                            latestWrittenSequence = this@FbbEngine.latestWrittenSequence.get(),
+                            latestDurableSequence = this@FbbEngine.latestDurableSequence.get(),
                         )
                     }
                     writeFooterLocked(FbbReportStatus.CRASHED)
@@ -253,10 +258,15 @@ internal class FbbEngine private constructor(
      */
     fun completeSession() {
         synchronized(recordLock) {
-            flushAndForce()
-            updateMetadata { copy(status = FbbReportStatus.COMPLETED) }
-            writeFooterLocked(FbbReportStatus.COMPLETED)
-            storage.writeSessionMetadata(metadata)
+            if (!running.compareAndSet(true, false)) return
+            synchronized(queueAccessLock) {
+                synchronized(writerProcessingLock) {
+                    flushAndForce()
+                    updateMetadata { copy(status = FbbReportStatus.COMPLETED) }
+                    writeFooterLocked(FbbReportStatus.COMPLETED)
+                    storage.writeSessionMetadata(metadata)
+                }
+            }
         }
     }
 
@@ -279,14 +289,19 @@ internal class FbbEngine private constructor(
      * Runs the close operation.
      */
     override fun close() {
-        running.set(false)
-        flushAndForce()
+        synchronized(recordLock) {
+            if (!closed.compareAndSet(false, true)) return
+            running.set(false)
+            flushAndForce()
+        }
         runCatching {
             writerThread.join(WRITER_JOIN_TIMEOUT_MILLIS)
         }.onFailure {
             if (it is InterruptedException) Thread.currentThread().interrupt()
         }
-        runCatching { fileWriter.close() }.onFailure(::rememberWriterFailure)
+        synchronized(writerProcessingLock) {
+            runCatching { fileWriter.close() }.onFailure(::rememberWriterFailure)
+        }
     }
 
     /**
@@ -319,6 +334,7 @@ internal class FbbEngine private constructor(
     private fun writerLoop() {
         while (running.get() || queue.isNotEmpty()) {
             synchronized(queueAccessLock) {
+                if (!running.get() && queue.isEmpty()) return
                 val record =
                     runCatching {
                         queue.poll(config.normalFlushIntervalMillis, TimeUnit.MILLISECONDS)
@@ -457,7 +473,9 @@ internal class FbbEngine private constructor(
      * Runs the updateMetadata operation.
      */
     private fun updateMetadata(update: FbbSessionMetadata.() -> FbbSessionMetadata) {
-        metadata = metadata.update()
+        synchronized(metadataLock) {
+            metadata = metadata.update()
+        }
     }
 
     /**
@@ -573,11 +591,15 @@ private class FbbCrashHandler(
      * Runs the uncaughtException operation.
      */
     override fun uncaughtException(thread: Thread, error: Throwable) {
-        engine.recordCrashSynchronously(thread, error)
-        if (previous != null && previous !== this) {
-            previous.uncaughtException(thread, error)
-        } else {
-            Runtime.getRuntime().exit(10)
+        try {
+            engine.recordCrashSynchronously(thread, error)
+        } finally {
+            // A failing disk must not prevent Android's handler from terminating the process.
+            if (previous != null && previous !== this) {
+                previous.uncaughtException(thread, error)
+            } else {
+                Runtime.getRuntime().exit(10)
+            }
         }
     }
 

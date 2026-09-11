@@ -9,173 +9,53 @@ import com.shahbaz.flightblackbox.FbbReportDetails
 import com.shahbaz.flightblackbox.FbbReportStatus
 import com.shahbaz.flightblackbox.FlightBlackBox
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/**
- * Documents the ReportsUiState type and the role it plays in this module.
- */
+/** Immutable report list, selection, and storage-operation feedback. */
 data class ReportsUiState(
-    /**
-     * Exposes the reports value.
-     */
     val reports: List<FbbReportDetails> = emptyList(),
-    /**
-     * Exposes the selectedSessionIds value.
-     */
     val selectedSessionIds: Set<String> = emptySet(),
-    /**
-     * Exposes the selectionMode value.
-     */
     val selectionMode: Boolean = false,
-    /**
-     * Exposes the busy value.
-     */
     val busy: Boolean = true,
-    /**
-     * Exposes the message value.
-     */
     val message: String? = null,
 )
 
-/**
- * Documents the ReportsViewModel type and the role it plays in this module.
- */
+/** Android lifecycle and IO adapter for report presentation. */
 class ReportsViewModel(application: Application) : AndroidViewModel(application) {
-    /**
-     * Exposes the appContext value.
-     */
-    private val appContext: Application
-        get() = getApplication()
-
-    /**
-     * Exposes the _uiState value.
-     */
-    private val _uiState = MutableStateFlow(ReportsUiState())
-    /**
-     * Exposes the uiState value.
-     */
-    val uiState: StateFlow<ReportsUiState> = _uiState
-
-    init {
-        refresh()
-    }
-
-    /**
-     * Runs the refresh operation.
-     */
-    fun refresh() {
-        viewModelScope.launch {
-            _uiState.update { it.copy(busy = true) }
-            val reports = withContext(Dispatchers.IO) {
-                FlightBlackBox.reports(appContext).getAllReportDetails()
+    private val presenter = ReportsPresenter(
+        scope = viewModelScope,
+        source = object : ReportsDataSource {
+            override suspend fun load(): List<FbbReportDetails> = withContext(Dispatchers.IO) {
+                FlightBlackBox.reports(application).getAllReportDetails()
             }
-            _uiState.update { state ->
-                state.copy(
-                    reports = reports,
-                    selectedSessionIds = state.selectedSessionIds
-                        .intersect(reports.map { it.descriptor.sessionId }.toSet()),
-                    busy = false,
+
+            override suspend fun delete(sessionIds: Set<String>): Int = withContext(Dispatchers.IO) {
+                val deleted = FlightBlackBox.reports(application).deleteReports(sessionIds)
+                // Audit the mutation before cancellable delivery back to the screen.
+                FlightBlackBox.record(
+                    type = FbbEventType.USER,
+                    description = "Reports deleted selected flight black box reports",
+                    metadata = mapOf("count" to sessionIds.size, "deleted" to deleted),
+                    persistence = FbbPersistence.IMPORTANT,
                 )
+                deleted
             }
-        }
-    }
+        },
+    )
+    val uiState: StateFlow<ReportsUiState> = presenter.state
 
-    /**
-     * Runs the enterSelectionMode operation.
-     */
-    fun enterSelectionMode(sessionId: String) {
-        _uiState.update { state ->
-            val selected = state.selectedSessionIds.toMutableSet()
-            if (state.canSelect(sessionId)) selected += sessionId
-            state.copy(selectionMode = true, selectedSessionIds = selected)
-        }
-    }
+    init { refresh() }
 
-    /**
-     * Runs the toggleReportSelection operation.
-     */
-    fun toggleReportSelection(sessionId: String) {
-        _uiState.update { state ->
-            if (!state.canSelect(sessionId)) return@update state
-            val selected = state.selectedSessionIds.toMutableSet()
-            if (!selected.add(sessionId)) selected.remove(sessionId)
-            state.copy(selectedSessionIds = selected)
-        }
-    }
-
-    /**
-     * Runs the setAllReportsSelected operation.
-     */
-    fun setAllReportsSelected(selected: Boolean) {
-        _uiState.update { state ->
-            state.copy(
-                selectionMode = true,
-                selectedSessionIds = if (selected) {
-                    state.reports
-                        .filterNot { it.isActiveReport }
-                        .map { it.descriptor.sessionId }
-                        .toSet()
-                } else {
-                    emptySet()
-                },
-            )
-        }
-    }
-
-    /**
-     * Runs the clearSelection operation.
-     */
-    fun clearSelection() {
-        _uiState.update { it.copy(selectionMode = false, selectedSessionIds = emptySet()) }
-    }
-
-    /**
-     * Runs the deleteSelectedReports operation.
-     */
-    fun deleteSelectedReports() {
-        val selected = _uiState.value.selectedSessionIds
-        if (selected.isEmpty()) return
-        viewModelScope.launch {
-            val deleted = withContext(Dispatchers.IO) {
-                FlightBlackBox.reports(appContext).deleteReports(selected)
-            }
-            FlightBlackBox.record(
-                type = FbbEventType.USER,
-                description = "Reports deleted selected flight black box reports",
-                metadata = mapOf("count" to selected.size, "deleted" to deleted),
-                persistence = FbbPersistence.IMPORTANT,
-            )
-            _uiState.update {
-                it.copy(
-                    selectionMode = false,
-                    selectedSessionIds = emptySet(),
-                    message = if (deleted > 0) "$deleted report(s) deleted" else "No reports were deleted",
-                )
-            }
-            refresh()
-        }
-    }
-
-    /**
-     * Runs the clearMessage operation.
-     */
-    fun clearMessage() {
-        _uiState.update { it.copy(message = null) }
-    }
-
-    /**
-     * Runs the ReportsUiState operation.
-     */
-    private fun ReportsUiState.canSelect(sessionId: String): Boolean =
-        reports.firstOrNull { it.descriptor.sessionId == sessionId }?.isActiveReport == false
+    fun refresh() = presenter.refresh()
+    fun enterSelectionMode(sessionId: String) = presenter.enterSelectionMode(sessionId)
+    fun toggleReportSelection(sessionId: String) = presenter.toggleReportSelection(sessionId)
+    fun setAllReportsSelected(selected: Boolean) = presenter.setAllReportsSelected(selected)
+    fun clearSelection() = presenter.clearSelection()
+    fun deleteSelectedReports() = presenter.deleteSelectedReports()
+    fun clearMessage() = presenter.clearMessage()
 }
 
-/**
- * Exposes the FbbReportDetails value.
- */
+/** Either active descriptor signal prevents selection; storage independently enforces deletion safety. */
 val FbbReportDetails.isActiveReport: Boolean
     get() = descriptor.active || descriptor.status == FbbReportStatus.ACTIVE

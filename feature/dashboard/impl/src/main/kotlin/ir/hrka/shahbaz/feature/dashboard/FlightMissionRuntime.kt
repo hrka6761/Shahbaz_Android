@@ -43,6 +43,7 @@ import ir.hrka.shahbaz.flightcontroller.GeoPoint
 import ir.hrka.shahbaz.flightcontroller.PhoneSensorSnapshot
 import ir.hrka.shahbaz.flightcontroller.TimedSensorValue
 import ir.hrka.shahbaz.hardwareconnection.BoardActuatorCommandResult
+import ir.hrka.shahbaz.hardwareconnection.BoardActuatorRejection
 import ir.hrka.shahbaz.hardwareconnection.BoardConnectionState
 import ir.hrka.shahbaz.hardwareconnection.BoardMotorPulse
 import ir.hrka.shahbaz.hardwareconnection.BoardTelemetrySnapshot
@@ -200,7 +201,7 @@ internal class FlightMissionRuntime internal constructor(
         autopilotConfig: AutopilotConfig = AutopilotConfig(),
     ) : this(
         inputs = inputs,
-        phoneSensorSource = AndroidFlightPhoneSensorSource(context),
+        phoneSensorSource = AndroidFlightPhoneSensorSource(context, flightControllerConfig.estimation),
         boardStateSource = BorrowedHardwareStateSource(board),
         flightController = FlightController.create(flightControllerConfig),
         autopilot = Autopilot.create(flightPlan, autopilotConfig),
@@ -264,7 +265,7 @@ internal class FlightMissionRuntime internal constructor(
     fun emergencyStop(): Boolean {
         if (closed.get()) return false
         enqueue(AutopilotRequest.EMERGENCY_STOP)
-        val result = actuatorSink.apply(FlightControllerActuatorAction.EmergencyStop)
+        val result = submitActuatorAction(FlightControllerActuatorAction.EmergencyStop)
         handleActionResult(
             action = FlightControllerActuatorAction.EmergencyStop,
             result = result,
@@ -288,22 +289,25 @@ internal class FlightMissionRuntime internal constructor(
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         loopJob?.cancel()
-        synchronized(iterationLock) {
-            val safetyAction = when (flightController.snapshot.value.armingState) {
-                FlightControllerArmingState.ARMED,
-                FlightControllerArmingState.ARMING,
-                FlightControllerArmingState.DISARMING,
-                FlightControllerArmingState.FAILSAFE,
-                FlightControllerArmingState.EMERGENCY_STOPPED,
-                -> FlightControllerActuatorAction.EmergencyStop
-                FlightControllerArmingState.DISARMED -> FlightControllerActuatorAction.Disarm
+        try {
+            synchronized(iterationLock) {
+                val safetyAction = when (flightController.snapshot.value.armingState) {
+                    FlightControllerArmingState.ARMED,
+                    FlightControllerArmingState.ARMING,
+                    FlightControllerArmingState.DISARMING,
+                    FlightControllerArmingState.FAILSAFE,
+                    FlightControllerArmingState.EMERGENCY_STOPPED,
+                    -> FlightControllerActuatorAction.EmergencyStop
+                    FlightControllerArmingState.DISARMED -> FlightControllerActuatorAction.Disarm
+                }
+                handleActionResult(safetyAction, submitActuatorAction(safetyAction), false)
             }
-            actuatorSink.apply(safetyAction)
+        } finally {
+            runCatching { phoneSensorSource.close() }
+            prepared.set(false)
+            mutableState.value = currentState(running = false)
+            scope.cancel()
         }
-        runCatching { phoneSensorSource.close() }
-        prepared.set(false)
-        mutableState.value = currentState(running = false)
-        scope.cancel()
     }
 
     /** Retains only the highest-priority pending intent, so UI repetition cannot grow a queue. */
@@ -396,10 +400,21 @@ internal class FlightMissionRuntime internal constructor(
     }
 
     private fun applyAction(action: FlightControllerActuatorAction): Boolean {
-        val result = actuatorSink.apply(action)
+        val result = submitActuatorAction(action)
         handleActionResult(action, result, sendImmediateEmergencyOverride = true)
         return result !is BoardActuatorCommandResult.Rejected
     }
+
+    /** A broken transport must not throw again while the runtime is attempting containment. */
+    private fun submitActuatorAction(action: FlightControllerActuatorAction): BoardActuatorCommandResult =
+        try {
+            actuatorSink.apply(action)
+        } catch (error: Exception) {
+            BoardActuatorCommandResult.Rejected(
+                BoardActuatorRejection.INTERNAL_ERROR,
+                error.message?.takeIf(String::isNotBlank) ?: "Actuator transport failed",
+            )
+        }
 
     private fun handleActionResult(
         action: FlightControllerActuatorAction,
@@ -420,7 +435,10 @@ internal class FlightMissionRuntime internal constructor(
             sendImmediateEmergencyOverride &&
             action != FlightControllerActuatorAction.EmergencyStop
         ) {
-            actuatorSink.apply(FlightControllerActuatorAction.EmergencyStop)
+            val emergencyResult = submitActuatorAction(FlightControllerActuatorAction.EmergencyStop)
+            if (emergencyResult is BoardActuatorCommandResult.Rejected) {
+                firstActuatorFailure.compareAndSet(null, emergencyResult)
+            }
         }
         mutableState.value = currentState(running = prepared.get())
     }
@@ -437,7 +455,7 @@ internal class FlightMissionRuntime internal constructor(
             ),
         )
         enqueue(AutopilotRequest.EMERGENCY_STOP)
-        val result = actuatorSink.apply(FlightControllerActuatorAction.EmergencyStop)
+        val result = submitActuatorAction(FlightControllerActuatorAction.EmergencyStop)
         handleActionResult(
             action = FlightControllerActuatorAction.EmergencyStop,
             result = result,
@@ -468,8 +486,12 @@ internal class FlightMissionRuntime internal constructor(
 
 private class AndroidFlightPhoneSensorSource(
     context: Context,
+    estimationConfig: ir.hrka.shahbaz.flightcontroller.StateEstimationConfig,
 ) : FlightPhoneSensorSource {
-    private val delegate = AndroidPhoneSensorSource(context.applicationContext)
+    private val delegate = AndroidPhoneSensorSource(
+        context.applicationContext,
+        estimationConfig = estimationConfig,
+    )
 
     override val frame: StateFlow<AndroidPhoneSensorFrame> = delegate.frame
 
@@ -524,6 +546,10 @@ internal fun buildControllerInput(
                         missionInputs.navigationAltitudeAboveMeanSeaLevelMeters,
                 ),
                 timestampNanos = fix.observedAtNanos,
+                // Android accuracy is a 68% horizontal radius. Treating it as each axis's
+                // sigma is conservative; do not reinterpret it as exact position.
+                standardDeviation = fix.horizontalAccuracyMeters.takeIf { it > 0.0 },
+                timestampUncertaintyNanos = fix.timestampUncertaintyNanos,
             )
         },
     )
@@ -545,27 +571,47 @@ internal fun BoardTelemetrySnapshot.toExternalSensorSnapshot(): ExternalSensorSn
     val groundRangeTimestamp = groundRange?.observedTimestampNanos()
     return ExternalSensorSnapshot(
         temperatureCelsius = if (environment != null && environmentTimestamp != null) {
-            TimedSensorValue(environment.value.temperatureCelsius, environmentTimestamp)
+            TimedSensorValue(
+                environment.value.temperatureCelsius,
+                environmentTimestamp,
+                timestampUncertaintyNanos = environment.timestampUncertaintyNanos,
+            )
         } else {
             null
         },
         relativeHumidityPercent = if (environment != null && environmentTimestamp != null) {
-            TimedSensorValue(environment.value.relativeHumidityPercent, environmentTimestamp)
+            TimedSensorValue(
+                environment.value.relativeHumidityPercent,
+                environmentTimestamp,
+                timestampUncertaintyNanos = environment.timestampUncertaintyNanos,
+            )
         } else {
             null
         },
         pressurePascal = if (pressure != null && pressureTimestamp != null) {
-            TimedSensorValue(pressure.value.pressurePascal, pressureTimestamp)
+            TimedSensorValue(
+                pressure.value.pressurePascal,
+                pressureTimestamp,
+                timestampUncertaintyNanos = pressure.timestampUncertaintyNanos,
+            )
         } else {
             null
         },
         altitudeAboveMeanSeaLevelMeters = if (pressure != null && pressureTimestamp != null) {
-            TimedSensorValue(pressure.value.altitudeAboveMeanSeaLevelMeters, pressureTimestamp)
+            TimedSensorValue(
+                pressure.value.altitudeAboveMeanSeaLevelMeters,
+                pressureTimestamp,
+                timestampUncertaintyNanos = pressure.timestampUncertaintyNanos,
+            )
         } else {
             null
         },
         downwardRangeMeters = if (groundRange != null && groundRangeTimestamp != null) {
-            TimedSensorValue(groundRange.value.distanceMeters, groundRangeTimestamp)
+            TimedSensorValue(
+                groundRange.value.distanceMeters,
+                groundRangeTimestamp,
+                timestampUncertaintyNanos = groundRange.timestampUncertaintyNanos,
+            )
         } else {
             null
         },
@@ -581,6 +627,7 @@ internal fun BoardTelemetrySnapshot.toAutopilotGroundRangeObservation():
         distanceMeters = sample.value.distanceMeters,
         signalQualityPercent = sample.value.signalQualityPercent,
         observedAtNanos = timestampNanos,
+        timestampUncertaintyNanos = sample.timestampUncertaintyNanos,
     )
 }
 
@@ -622,6 +669,15 @@ internal fun FlightControllerSnapshot.toAutopilotControllerSnapshot(): ContractC
             groundRangeObservedAtNanos = estimate.groundRangeObservedAtNanos,
             groundRelativeVerticalVelocityObservedAtNanos =
                 estimate.groundRelativeVerticalVelocityObservedAtNanos,
+            altitudeStandardDeviationMeters = estimate.altitudeStandardDeviationMeters,
+            verticalVelocityStandardDeviationMetersPerSecond =
+                estimate.verticalVelocityStandardDeviationMetersPerSecond,
+            horizontalPositionStandardDeviationMeters = estimate.horizontalPositionStandardDeviationMeters,
+            horizontalVelocityStandardDeviationMetersPerSecond =
+                estimate.horizontalVelocityStandardDeviationMetersPerSecond,
+            groundRangeStandardDeviationMeters = estimate.groundRangeStandardDeviationMeters,
+            groundRelativeVerticalVelocityStandardDeviationMetersPerSecond =
+                estimate.groundRelativeVerticalVelocityStandardDeviationMetersPerSecond,
         ),
         health = ContractHealth(
             inputFresh = health.inputFresh,
