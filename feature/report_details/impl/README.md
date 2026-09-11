@@ -2,10 +2,10 @@
 
 The Report Details feature presents metadata for one Flight Black Box session and provides a
 bounded text viewer, search, copy, share, export, and deletion actions. It receives a session ID
-from `:app` and accesses files only through the public `:core:flight_black_box` report API.
+from `:app` and accesses files only through the public `:core:black_box` report API.
 
 Start with the [project overview](../../../README.md) and the
-[Flight Black Box guide](../../../core/flight_black_box/README.md).
+[Flight Black Box guide](../../../core/black_box/README.md).
 
 ## Responsibilities
 
@@ -28,8 +28,8 @@ Start with the [project overview](../../../README.md) and the
 | `src/main/kotlin/ir/hrka/shahbaz/feature/reportdetails/ReportDetailsViewModel.kt` | `ReportDetailsViewModel`, `ReportDetailsUiState`, `FbbReportDetails.isActiveReport` | Loads metadata/chunks/search matches, resolves report files, deletes eligible reports, and exposes `StateFlow`. |
 | `src/main/kotlin/ir/hrka/shahbaz/feature/reportdetails/ReportDetailsPresenter.kt` | `ReportDetailsPresenter`, `ReportDetailsDataSource` | Android-independent request coordination, cancellation, page reservation, and recoverable IO error handling. |
 | `src/main/AndroidManifest.xml` | `FileProvider` declaration | Exposes only approved report files as temporary read-only content URIs. |
-| `src/main/res/xml/flight_black_box_file_paths.xml` | Provider path policy | Limits sharing to `files/flight_black_box/reports/`. |
-| `build.gradle.kts` | Android-library configuration | Enables Compose and depends on `:core:flight_black_box`. |
+| `src/main/res/xml/black_box_file_paths.xml` | Provider path policy | Limits sharing to `files/black_box/reports/`. |
+| `build.gradle.kts` | Android-library configuration | Enables Compose and depends on `:core:black_box`. |
 
 The Gradle path contains an underscore, `:feature:report_details:impl`; the Android namespace is
 `ir.hrka.shahbaz.feature.reportdetails.impl`, and consumer-facing Kotlin types use package
@@ -66,7 +66,7 @@ enforces the same rule independently.
 
 ## Dependencies and ownership
 
-The only project dependency is `implementation(projects.core.flightBlackBox)`. AndroidX lifecycle,
+The only project dependency is `implementation(projects.core.blackBox)`. AndroidX lifecycle,
 activity-result APIs, coroutines, Compose/Material 3, and `FileProvider` support are implementation
 details. Navigation to the reports list remains in `:app`; this feature has no dependency on
 `:feature:reports:impl`.

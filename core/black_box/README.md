@@ -1,6 +1,6 @@
 # Shahbaz Flight Black Box
 
-`:core:flight_black_box` is an independent diagnostics module. Shahbaz modules may depend on it, but it
+`:core:black_box` is an independent diagnostics module. Shahbaz modules may depend on it, but it
 does not depend on app, feature, USB, navigation, Settings, or business-logic modules.
 
 Read the [project overview](../../README.md) for its process-wide role and the Settings -> Reports
@@ -29,9 +29,9 @@ The library has no Shahbaz project dependency. App and feature modules consume i
 The process initializes `FlightBlackBox` with an app-private `filesDir`. Initialization immediately
 creates:
 
-- `files/flight_black_box/reports/FBB_<date>_<time>_<short-session-id>.txt`
-- `files/flight_black_box/metadata/<session-id>.properties`
-- `files/flight_black_box/metadata/active_session.properties`
+- `files/black_box/reports/FBB_<date>_<time>_<short-session-id>.txt`
+- `files/black_box/metadata/<session-id>.properties`
+- `files/black_box/metadata/active_session.properties`
 
 The report header is flushed and forced before initialization returns. Normal app startup can then
 emit events without waiting for report creation.
@@ -216,8 +216,8 @@ TIMELINE
 ## Verification
 
 ```powershell
-.\gradlew.bat :core:flight_black_box:testDebugUnitTest `
-  :core:flight_black_box:lintDebug :core:flight_black_box:assembleDebug --no-daemon
+.\gradlew.bat :core:black_box:testDebugUnitTest `
+  :core:black_box:lintDebug :core:black_box:assembleDebug --no-daemon
 ```
 
 Local tests validate storage/format/recovery/ordering/privacy contracts with temporary files. They

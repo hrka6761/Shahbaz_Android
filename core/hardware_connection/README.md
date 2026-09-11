@@ -24,7 +24,7 @@ A standalone, UI-free Android USB-host library for the companion
 (`VID 0x303A`, `PID 0x4001`), owns USB permission and attach/detach handling, performs Shahbaz
 Protocol v2 setup, and publishes typed link and sensor state. It has no dependency on the Shahbaz
 app, feature modules, AndroidX, Compose, activity, fragment, or view API. It depends on
-`:core:flight_black_box` for audit events and exposes Kotlin coroutines `StateFlow` in its public
+`:core:black_box` for audit events and exposes Kotlin coroutines `StateFlow` in its public
 contract.
 
 The library remains telemetry-only by default. Actuator commands are available only when
@@ -103,7 +103,7 @@ All supported consumer declarations are in `ir.hrka.shahbaz.hardwareconnection`.
 | `src/test/kotlin/.../internal/UsbPermissionPolicyTest.kt`, `HandshakePolicyTest.kt`, `MaintenancePolicyTest.kt`, `ReceiverRegistrationTest.kt`, `DeviceInfoValidatorTest.kt`, `ActuatorCommandGuardTest.kt`, and `QuadXMotorFrameValidatorTest.kt` | Focused permission, handshake, maintenance, registration, device-validation, actuator-gating, and complete motor-frame tests. |
 | `src/test/kotlin/.../BoardModelsTest.kt` | Public configuration, value-object, and boundary invariant tests. |
 
-The module depends only on `:core:flight_black_box` internally and exposes Kotlin coroutines because
+The module depends only on `:core:black_box` internally and exposes Kotlin coroutines because
 `StateFlow` is part of the public API. It has no dependency on `:core:autopilot`,
 `:core:flight_controller`, a feature, or `:app`; that separation prevents transport code from
 silently acquiring mission authority.

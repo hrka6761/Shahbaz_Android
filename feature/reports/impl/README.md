@@ -2,10 +2,10 @@
 
 The Reports feature lists the app-private Flight Black Box sessions and allows users to inspect or
 delete completed reports. It is presentation and orchestration code over
-`:core:flight_black_box`; it neither records flight events nor parses the wire protocol.
+`:core:black_box`; it neither records flight events nor parses the wire protocol.
 
 Start with the [project overview](../../../README.md) and the
-[Flight Black Box guide](../../../core/flight_black_box/README.md).
+[Flight Black Box guide](../../../core/black_box/README.md).
 
 ## Responsibilities
 
@@ -23,7 +23,7 @@ Start with the [project overview](../../../README.md) and the
 | `src/main/kotlin/ir/hrka/shahbaz/feature/reports/ReportsScreen.kt` | `ReportsScreen` | Material 3 list, status cards, selection mode, deletion controls, messages, refresh, and back handling. |
 | `src/main/kotlin/ir/hrka/shahbaz/feature/reports/ReportsViewModel.kt` | `ReportsViewModel`, `ReportsUiState`, `FbbReportDetails.isActiveReport` | Android lifecycle/IO adapter, storage mutation audit, and public screen contract. |
 | `src/main/kotlin/ir/hrka/shahbaz/feature/reports/ReportsPresenter.kt` | `ReportsPresenter`, `ReportsDataSource` | Testable selection, latest-refresh cancellation, serialized deletion/reload, and visible failure handling. |
-| `build.gradle.kts` | Android-library configuration | Enables Compose and depends on `:core:flight_black_box`. |
+| `build.gradle.kts` | Android-library configuration | Enables Compose and depends on `:core:black_box`. |
 
 The Android namespace is `ir.hrka.shahbaz.feature.reports.impl`; consumer-facing Kotlin types use
 package `ir.hrka.shahbaz.feature.reports`. The module has no manifest because it contributes no
@@ -53,12 +53,12 @@ expose a snackbar message; a failed post-deletion reload clears potentially dele
 
 ## Dependencies and boundaries
 
-The only project dependency is `implementation(projects.core.flightBlackBox)`. AndroidX lifecycle,
+The only project dependency is `implementation(projects.core.blackBox)`. AndroidX lifecycle,
 coroutines, and Compose/Material 3 are implementation details. `:app` owns the Settings -> Reports
 -> Report Details route; this module does not depend on either sibling feature.
 
 Report creation, recovery, redaction, durability, file naming, and deletion authorization remain
-inside `:core:flight_black_box`. Sharing/exporting one report belongs to
+inside `:core:black_box`. Sharing/exporting one report belongs to
 `:feature:report_details:impl`.
 
 All current UI copy is declared in Kotlin, and the module owns no XML resources or permissions.
@@ -73,4 +73,4 @@ All current UI copy is declared in Kotlin, and the module owns no XML resources 
 `ReportsPresenterTest` covers refresh failure/retry, cancelled late reads and exceptions, selection
 rules, serialized reads/deletion, repeated taps, partial batch failure, and failed reload cleanup
 with controlled coroutine scheduling. Manually verify Compose rendering, opening details, and
-back navigation. Core report-storage behavior is covered by `:core:flight_black_box` tests.
+back navigation. Core report-storage behavior is covered by `:core:black_box` tests.

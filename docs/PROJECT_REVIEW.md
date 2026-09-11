@@ -12,7 +12,7 @@ generated build files, and the reference PX4 repository were not modified.
 | `core/flight_controller`, `core/flight_contracts` | Reject non-finite controller limits and non-representable variance models; normalize large finite geometry without overflowing intermediate squares; preserve first-observation timing uncertainty in the filter and fixed origin; reject invalid predictions atomically; evaluate only the locked altitude source. |
 | `core/autopilot` | Retain acquisition-time uncertainty when range snapshots repeat, invalidate range-derived speed across source gaps, and cache immutable mission validation. Existing arming, phase, corridor and touchdown gates remain in place. |
 | `core/hardware_connection` | Bind queued actuator/safety commands to the originating USB attachment, recheck readiness and output bounds/age at dispatch, and snapshot mutable servo batches. |
-| `core/flight_black_box` | Stop event admission before terminal footers, serialize metadata updates, make close idempotent, preserve UTF-8 at report chunk boundaries, and stream recovery over committed event headers. |
+| `core/black_box` | Stop event admission before terminal footers, serialize metadata updates, make close idempotent, preserve UTF-8 at report chunk boundaries, and stream recovery over committed event headers. |
 | `feature/dashboard/impl` | Convert actuator transport exceptions into explicit failures; containment must not throw recursively, and close must release owned sensors even when transport fails. |
 | `feature/report_details/impl` | Reserve pages before asynchronous reads; cancel obsolete metadata/text/search work; ignore late results and late IO failures; report recoverable errors; debounce search; move export file/provider IO off the UI thread. |
 | `feature/reports/impl`, `feature/settings/impl` | Handle storage failures without crashing or leaving busy state set; ignore obsolete refresh results/errors; serialize list reads with deletion; reload after partial deletion failures; reconcile active-report selection. Deletion auditing remains coupled to the storage action. |
@@ -69,7 +69,7 @@ signed production release or evidence of physical flight readiness.
 | `core/autopilot` | 63 |
 | `core/compass` | 30 |
 | `core/designsystem` | 5 |
-| `core/flight_black_box` | 13 |
+| `core/black_box` | 13 |
 | `core/flight_controller` | 63 |
 | `core/hardware_connection` | 96 |
 | `core/map` | 5 |

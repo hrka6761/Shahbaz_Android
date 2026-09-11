@@ -13,7 +13,7 @@ Start with the [project overview](../../../README.md) for the end-to-end aircraf
 - Sum warning and error counts across all report details.
 - Refresh the summary without blocking the main thread.
 - Navigate to `:feature:reports:impl` through a callback owned by `:app`.
-- Keep report storage and parsing inside `:core:flight_black_box`.
+- Keep report storage and parsing inside `:core:black_box`.
 
 ## Files and types
 
@@ -23,7 +23,7 @@ Start with the [project overview](../../../README.md) for the end-to-end aircraf
 | `src/main/kotlin/ir/hrka/shahbaz/feature/settings/SettingsViewModel.kt` | `SettingsViewModel`, `SettingsUiState` | Loads report details and storage statistics on `Dispatchers.IO`, then exposes immutable screen state through `StateFlow`. |
 | `src/main/kotlin/ir/hrka/shahbaz/feature/settings/SettingsPresenter.kt` | `SettingsPresenter`, `SettingsSnapshot` | Testable latest-refresh-wins cancellation and error/busy handling while preserving the last successful summary. |
 | `src/main/AndroidManifest.xml` | Empty feature manifest | Contributes no permission, component, or hardware requirement. |
-| `build.gradle.kts` | Android-library configuration | Enables Compose and depends on `:core:flight_black_box`. |
+| `build.gradle.kts` | Android-library configuration | Enables Compose and depends on `:core:black_box`. |
 
 The Android namespace is `ir.hrka.shahbaz.feature.settings.impl`; consumer-facing Kotlin types use
 package `ir.hrka.shahbaz.feature.settings`.
@@ -51,11 +51,11 @@ retry.
 
 The feature is read-only. Report deletion belongs to `:feature:reports:impl` and
 `:feature:report_details:impl`; recorder configuration and storage rules belong to
-`:core:flight_black_box`.
+`:core:black_box`.
 
 ## Dependencies and ownership
 
-The only project dependency is `implementation(projects.core.flightBlackBox)`. The feature also
+The only project dependency is `implementation(projects.core.blackBox)`. The feature also
 uses AndroidX lifecycle, coroutines, and Compose/Material 3. No core module or sibling feature may
 depend on this implementation module. `:app` owns navigation to and from it.
 
@@ -72,4 +72,4 @@ runtime permissions.
 `SettingsPresenterTest` covers complete summary publication, failure/retry, stale success and
 exception suppression, and cancellation of redundant queued scans using controlled coroutine
 scheduling. Manually verify progress/error rendering, back navigation, and the Manage Reports
-route. Storage semantics are tested in `:core:flight_black_box`.
+route. Storage semantics are tested in `:core:black_box`.

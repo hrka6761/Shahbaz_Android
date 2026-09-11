@@ -50,7 +50,7 @@ dependencies {
     implementation(projects.core.domain)
     implementation(projects.core.flightContracts)
     implementation(projects.core.flightController)
-    implementation(projects.core.flightBlackBox)
+    implementation(projects.core.blackBox)
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.viewmodel.ktx)
     implementation(platform(libs.androidx.compose.bom))

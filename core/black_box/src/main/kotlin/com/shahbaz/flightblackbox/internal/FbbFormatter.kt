@@ -71,7 +71,7 @@ internal class FbbFormatter(
         "Trace Level: ${config.traceLevel}",
         "Durability Mode: ${config.durabilityMode}",
         "Queue Capacity: ${config.queueCapacity}",
-        "Storage: files/flight_black_box/reports/${session.reportFileName}",
+        "Storage: files/black_box/reports/${session.reportFileName}",
         "--------------------------------------------------",
         "TIMELINE",
     )

@@ -76,7 +76,7 @@ graph LR
   map[":feature:map:impl"]
   compass[":core:compass"]
   designsystem[":core:designsystem"]
-  blackbox[":core:flight_black_box"]
+  blackbox[":core:black_box"]
   model[":core:model"]
   domain[":core:domain"]
   app[":app"]

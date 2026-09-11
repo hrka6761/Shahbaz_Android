@@ -89,7 +89,7 @@ class FlightBlackBoxConfiguration internal constructor(context: Context) {
     }
 
     private companion object {
-        const val PREFERENCES_NAME = "flight_black_box_configuration"
+        const val PREFERENCES_NAME = "black_box_configuration"
         const val KEY_TRACE_LEVEL = "traceLevel"
         const val KEY_DURABILITY_MODE = "durabilityMode"
         const val KEY_QUEUE_CAPACITY = "queueCapacity"

@@ -25,7 +25,7 @@ android {
 }
 
 dependencies {
-    implementation(projects.core.flightBlackBox)
+    implementation(projects.core.blackBox)
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.viewmodel.ktx)

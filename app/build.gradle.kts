@@ -39,7 +39,7 @@ android {
 }
 
 dependencies {
-    implementation(projects.core.flightBlackBox)
+    implementation(projects.core.blackBox)
     implementation(projects.core.designsystem)
     implementation(projects.feature.map.impl)
     implementation(projects.feature.dashboard.impl)

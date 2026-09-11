@@ -371,7 +371,7 @@ internal class FbbStorage private constructor(private val rootDir: File) {
          * Runs the fromFilesDir operation.
          */
         fun fromFilesDir(filesDir: File): FbbStorage =
-            FbbStorage(File(filesDir, "flight_black_box"))
+            FbbStorage(File(filesDir, "black_box"))
     }
 }
 

@@ -251,7 +251,7 @@ graph TD
   controller[":core:flight_controller"]
   contracts[":core:flight_contracts"]
   hardware[":core:hardware_connection"]
-  blackbox[":core:flight_black_box"]
+  blackbox[":core:black_box"]
   compass[":core:compass"]
   model[":core:model"]
   domain[":core:domain"]
@@ -316,7 +316,7 @@ currently not consumed, and `:core:remote_pilot` is an intentionally empty futur
 | [`:core:autopilot`](core/autopilot/README.md) | Deterministic point-to-point policy, motion profiles, range handover, touchdown rules, abort/containment, and structured issue reporting. |
 | [`:core:flight_controller`](core/flight_controller/README.md) | Prototype estimator, arming/health gates, cascaded feedback loops, Quad-X allocator, and neutral actuator actions. |
 | [`:core:hardware_connection`](core/hardware_connection/README.md) | Standalone USB-host/Protocol v2 client, typed telemetry/status, guarded coherent motor-frame API, and board lifecycle. |
-| [`:core:flight_black_box`](core/flight_black_box/README.md) | App-private durable execution reports, crash recovery, redaction, health, and report-management API. |
+| [`:core:black_box`](core/black_box/README.md) | App-private durable execution reports, crash recovery, redaction, health, and report-management API. |
 | [`:core:remote_pilot`](core/remote_pilot/README.md) | Empty marker reserved for a future manual/remote pilot; no control or project dependency exists yet. |
 
 Each feature is an implementation-only module because `:app` owns the current navigation contract.
@@ -340,7 +340,7 @@ complete public surface, invariants, usage, and focused tests.
 | Neutral contracts | `core/flight_contracts/.../FlightContracts.kt` defines finite vectors/quaternions, local reference/state feedback, position and ground-relative targets, bounded commands, lifecycle, health, and tracking values. |
 | Feedback control | `core/flight_controller/.../FlightControllerModels.kt` is the public model/config/action surface. `FlightController.kt` exposes synchronous stepping. `FlightControlInternals.kt` contains estimation, control cascades, PID/anti-windup, and Quad-X allocation. `SensorEstimation.kt` owns noise models, covariance filters and sample-time derivatives; `ControlTargetTracker.kt` owns confidence, dwell and hysteresis. `AndroidPhoneSensorSource.kt` adapts Android sensors. |
 | Board link | `core/hardware_connection/.../HardwareConnection.kt` is the public facade; `BoardModels.kt` is its typed public contract. `internal/protocol/WireProtocol.kt` and `BoardProtocolSession.kt` own codecs/session/dispatch. `internal/usb/AndroidUsbCdcTransport.kt` owns Android USB. The remaining internal policies validate permission, receivers, handshake, maintenance, device identity, actuator commands, motor frames, and telemetry. |
-| Diagnostics | `core/flight_black_box/.../FlightBlackBox.kt`, `FlightBlackBoxModels.kt`, and `FlightBlackBoxConfiguration.kt` form the public API. `internal/FbbEngine.kt`, `FbbStorage.kt`, `FbbFormatter.kt`, `FbbRedactor.kt`, and `FbbReportFileWriter.kt` implement recording, recovery, formatting, privacy, and durability. |
+| Diagnostics | `core/black_box/.../FlightBlackBox.kt`, `FlightBlackBoxModels.kt`, and `FlightBlackBoxConfiguration.kt` form the public API. `internal/FbbEngine.kt`, `FbbStorage.kt`, `FbbFormatter.kt`, `FbbRedactor.kt`, and `FbbReportFileWriter.kt` implement recording, recovery, formatting, privacy, and durability. |
 | Diagnostics UI | `SettingsScreen/ViewModel`, `ReportsScreen/ViewModel`, and `ReportDetailsScreen/ViewModel` are thin lifecycle/Compose layers over `FlightBlackBoxReports`; report details also owns the scoped `FileProvider` manifest and XML path. |
 | Reusable UI/sensors | `core/compass` owns the `Compass` API and Android sensor implementation. `core/designsystem` owns `ShahbazTheme`, `CompassView`, and `AttitudeIndicatorView`. `core/map` owns `FlightRouteMap` but is not currently wired into either feature. |
 
@@ -375,7 +375,7 @@ emergency containment. USB permission return, detach/re-enumeration, foreground 
 are handled as explicit states rather than assumed lifecycle timing.
 
 `ShahbazApplication` initializes a strict, deep Flight Black Box session under
-`files/flight_black_box`. Producers record lifecycle, user, state, decision, navigation, USB,
+`files/black_box`. Producers record lifecycle, user, state, decision, navigation, USB,
 warning, error, exception, crash, and recovery events through a bounded ordered writer. Reports are
 append-only UTF-8 text with stable event IDs and causal fields so people and diagnostic agents can
 reconstruct a session. Sensitive-key redaction and binary hashing reduce accidental disclosure,
@@ -408,7 +408,7 @@ Run all current local unit-test families, lint, module-independence verification
 ```powershell
 .\gradlew.bat :core:model:test :core:domain:test :core:flight_contracts:test `
   :core:compass:testDebugUnitTest :core:designsystem:testDebugUnitTest `
-  :core:map:testDebugUnitTest :core:flight_black_box:testDebugUnitTest `
+  :core:map:testDebugUnitTest :core:black_box:testDebugUnitTest `
   :core:hardware_connection:testDebugUnitTest :core:flight_controller:testDebugUnitTest `
   :core:autopilot:testDebugUnitTest :feature:map:impl:testDebugUnitTest `
   :feature:dashboard:impl:testDebugUnitTest :app:testDebugUnitTest `

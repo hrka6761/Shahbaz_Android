@@ -26,7 +26,7 @@ the [flight-readiness matrix](../../docs/PX4_COMPATIBILITY_MATRIX.md) for the di
 | `src/test/kotlin/ir/hrka/shahbaz/flightcontroller/FlightNumericalBoundaryTest.kt` | Numerical boundary regressions | Finite control limits, scale-safe geometry, representable variances, initial clock/datum uncertainty, atomic filter rejection, and isolation of unused altitude sources. |
 
 Consumer-facing declarations use package `ir.hrka.shahbaz.flightcontroller`. The module exposes
-coroutines because `StateFlow` is public and uses `:core:flight_black_box` only as an implementation
+coroutines because `StateFlow` is public and uses `:core:black_box` only as an implementation
 dependency. It does not depend on `:core:autopilot`, `:core:flight_contracts`,
 `:core:hardware_connection`, the app, or a feature. The dashboard composition layer owns explicit
 contract and hardware conversion; `verifyFlightModuleIndependence` protects that boundary.

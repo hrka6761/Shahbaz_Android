@@ -58,7 +58,7 @@ contract.
 The module exposes `:core:autopilot`, `:core:model`, `:core:compass`, and
 `:core:hardware_connection` with `api` because their types cross its public surface. It consumes
 `:core:designsystem`, `:core:domain`, `:core:flight_contracts`, `:core:flight_controller`, and
-`:core:flight_black_box` through `implementation`. It does not depend on `:core:map`: the current
+`:core:black_box` through `implementation`. It does not depend on `:core:map`: the current
 screen contains its own fixed-origin/destination MapLibre renderer and does not show live vehicle
 position. No core module may depend on this feature.
 

@@ -28,7 +28,7 @@ dependencies {
     api(projects.core.compass)
     api(projects.core.model)
     implementation(projects.core.designsystem)
-    implementation(projects.core.flightBlackBox)
+    implementation(projects.core.blackBox)
     implementation(projects.core.domain)
 
     implementation(libs.androidx.core.ktx)

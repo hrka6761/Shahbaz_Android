@@ -63,7 +63,7 @@ The Gradle namespace and application ID are both `ir.hrka.shahbaz`.
 ```mermaid
 graph LR
   app[":app"]
-  blackbox[":core:flight_black_box"]
+  blackbox[":core:black_box"]
   designsystem[":core:designsystem"]
   map[":feature:map:impl"]
   dashboard[":feature:dashboard:impl"]

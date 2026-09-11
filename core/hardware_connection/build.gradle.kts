@@ -30,7 +30,7 @@ android {
 }
 
 dependencies {
-    implementation(projects.core.flightBlackBox)
+    implementation(projects.core.blackBox)
     api(libs.kotlinx.coroutines.core)
     testImplementation(libs.junit)
 }

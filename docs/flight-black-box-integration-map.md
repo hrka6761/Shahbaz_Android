@@ -1,11 +1,11 @@
 # Flight Black Box Integration Map
 
 This document records the current Shahbaz Android Flight Black Box integration after the
-module was moved under `core:flight_black_box`.
+module was moved under `core:black_box`.
 
 ## Ownership
 
-- `core:flight_black_box` owns recorder startup, event ordering, durable report writing, crash
+- `core:black_box` owns recorder startup, event ordering, durable report writing, crash
   capture, previous-session recovery, safe report file access, report cleanup primitives, and
   persisted recorder configuration. Trace level is forced to `DEEP` and durability is forced to
   `STRICT` for every recorder session.
@@ -48,8 +48,8 @@ are not exposed by the current Reports UI.
 
 Automated checks run in this phase:
 
-- `.\gradlew.bat :core:flight_black_box:testDebugUnitTest`
-- `.\gradlew.bat :core:flight_black_box:testDebugUnitTest :app:testDebugUnitTest`
+- `.\gradlew.bat :core:black_box:testDebugUnitTest`
+- `.\gradlew.bat :core:black_box:testDebugUnitTest :app:testDebugUnitTest`
 - `.\gradlew.bat :feature:settings:impl:testDebugUnitTest :feature:reports:impl:testDebugUnitTest :feature:report_details:impl:testDebugUnitTest :app:testDebugUnitTest`
 
 The final Settings/app verification was run with `GRADLE_USER_HOME`, `TEMP`, and `TMP` pointed
