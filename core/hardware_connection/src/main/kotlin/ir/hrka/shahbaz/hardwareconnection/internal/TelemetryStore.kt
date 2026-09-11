@@ -41,6 +41,7 @@ internal class TelemetryStore(
     private var qnhHectopascal = validateQnh(initialQnhHectopascal)
     private var lastShtSequence: UInt? = null
     private var lastMsSequence: UInt? = null
+    private val acceptedMeasurementTimes = mutableMapOf<SensorKey, Pair<ULong, Long>>()
     private val lastRangeSequences = arrayOfNulls<UInt>(RANGEFINDER_COUNT)
     private val rangeAwaitingFirstSampleSinceMillis = arrayOfNulls<Long>(RANGEFINDER_COUNT)
     private var awaitingFirstSampleSinceMillis: Long? = null
@@ -53,6 +54,7 @@ internal class TelemetryStore(
      */
     fun awaitingTelemetry(startedAtMillis: Long) {
         require(startedAtMillis >= 0) { "Telemetry start time must be non-negative" }
+        acceptedMeasurementTimes.clear()
         rangeAwaitingFirstSampleSinceMillis.fill(startedAtMillis)
         val currentStatus = snapshot.deviceStatus
         var awaitingSnapshot = BoardTelemetrySnapshot(
@@ -118,6 +120,7 @@ internal class TelemetryStore(
      * Runs the disconnected operation.
      */
     fun disconnected() {
+        acceptedMeasurementTimes.clear()
         snapshot = BoardTelemetrySnapshot(
             diagnostics = snapshot.diagnostics,
         )
@@ -166,29 +169,55 @@ internal class TelemetryStore(
         sample: RawWireSensorSample,
         receivedAtMillis: Long,
         observedAtMillis: Long = receivedAtMillis,
+        timestampUncertaintyNanos: Long = 0L,
     ): SensorError? {
+        require(timestampUncertaintyNanos >= 0L)
         if (sample.sensorId !in 1..3) {
             acceptUnknown(sample, receivedAtMillis)
             return null
         }
-        return when (sample.sensorId) {
+        // v2 generic field 8 reports ceil(acquisition-window width / 2) in microseconds.
+        // Legacy firmware remains displayable, but absent timing evidence cannot enter control.
+        val acquisitionTiming = sample.fields.filter { it.fieldId == 8 }
+        if (acquisitionTiming.size > 1 ||
+            acquisitionTiming.singleOrNull()?.type?.let { it != RawSensorFieldType.UNSIGNED_32 } == true
+        ) return SensorError(SensorErrorCode.INVALID_PAYLOAD, "Invalid acquisition timing field", receivedAtMillis)
+        val producerUncertainty = acquisitionTiming.singleOrNull()?.rawBits
+            ?.takeUnless { it == UInt.MAX_VALUE }?.toLong()?.times(1_000L)
+            ?: Long.MAX_VALUE
+        val totalUncertainty = if (timestampUncertaintyNanos > Long.MAX_VALUE - producerUncertainty) {
+            Long.MAX_VALUE
+        } else timestampUncertaintyNanos + producerUncertainty
+        val measurement = sample.copy(fields = sample.fields.filter { it.fieldId != 8 })
+        val key = SensorKey(sample.sensorId, sample.instanceId)
+        val previousTime = acceptedMeasurementTimes[key]
+        if (previousTime != null &&
+            (sample.deviceTimestampUs <= previousTime.first || observedAtMillis < previousTime.second)
+        ) {
+            // A new packet/sequence must never make an old measurement fresh. Retain last good
+            // data at its original age; ordinary health maintenance will expire it.
+            return SensorError(SensorErrorCode.NOT_FRESH, "Sensor acquisition time did not advance", receivedAtMillis)
+        }
+        val error = when (sample.sensorId) {
             1 -> if (sample.instanceId == 0) {
-                acceptSht30(sample, receivedAtMillis, observedAtMillis)
+                acceptSht30(measurement, receivedAtMillis, observedAtMillis, totalUncertainty)
             } else {
                 invalidKnownInstance("SHT30", sample.instanceId, receivedAtMillis)
             }
             2 -> if (sample.instanceId == 0) {
-                acceptMs5611(sample, receivedAtMillis, observedAtMillis)
+                acceptMs5611(measurement, receivedAtMillis, observedAtMillis, totalUncertainty)
             } else {
                 invalidKnownInstance("MS5611", sample.instanceId, receivedAtMillis)
             }
             3 -> if (sample.instanceId in 0 until RANGEFINDER_COUNT) {
-                acceptVl53l0x(sample, receivedAtMillis, observedAtMillis)
+                acceptVl53l0x(measurement, receivedAtMillis, observedAtMillis, totalUncertainty)
             } else {
                 invalidKnownInstance("VL53L0X", sample.instanceId, receivedAtMillis)
             }
             else -> null
         }
+        if (error == null) acceptedMeasurementTimes[key] = sample.deviceTimestampUs to observedAtMillis
+        return error
     }
 
     /**
@@ -353,6 +382,7 @@ internal class TelemetryStore(
         sample: RawWireSensorSample,
         now: Long,
         observedAtMillis: Long,
+        timestampUncertaintyNanos: Long,
     ): SensorError? =
         try {
             requireForwardSequence(lastShtSequence, sample.sequence, "SHT30")
@@ -380,6 +410,7 @@ internal class TelemetryStore(
                         receivedAtElapsedRealtimeMillis = now,
                         quality = sample.quality(),
                         observedAtElapsedRealtimeMillis = observedAtMillis,
+                        timestampUncertaintyNanos = timestampUncertaintyNanos,
                     ),
                 ),
             )
@@ -399,6 +430,7 @@ internal class TelemetryStore(
         sample: RawWireSensorSample,
         now: Long,
         observedAtMillis: Long,
+        timestampUncertaintyNanos: Long,
     ): SensorError? =
         try {
             requireForwardSequence(lastMsSequence, sample.sequence, "MS5611")
@@ -431,6 +463,7 @@ internal class TelemetryStore(
                         receivedAtElapsedRealtimeMillis = now,
                         quality = sample.quality(),
                         observedAtElapsedRealtimeMillis = observedAtMillis,
+                        timestampUncertaintyNanos = timestampUncertaintyNanos,
                     ),
                 ),
             )
@@ -451,6 +484,7 @@ internal class TelemetryStore(
         sample: RawWireSensorSample,
         now: Long,
         observedAtMillis: Long,
+        timestampUncertaintyNanos: Long,
     ): SensorError? =
         try {
             val role = requireNotNull(RangefinderRole.fromInstanceId(sample.instanceId))
@@ -526,6 +560,7 @@ internal class TelemetryStore(
                         receivedAtElapsedRealtimeMillis = now,
                         quality = sample.quality(),
                         observedAtElapsedRealtimeMillis = observedAtMillis,
+                        timestampUncertaintyNanos = timestampUncertaintyNanos,
                     ),
                 )
                 snapshot = snapshot.withRangefinder(role, value)

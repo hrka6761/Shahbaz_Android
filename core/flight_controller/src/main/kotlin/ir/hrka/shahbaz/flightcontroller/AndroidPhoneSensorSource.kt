@@ -5,6 +5,10 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Process
+import android.os.SystemClock
 import com.shahbaz.flightblackbox.FbbEventRef
 import com.shahbaz.flightblackbox.FbbEventType
 import com.shahbaz.flightblackbox.FbbPersistence
@@ -77,12 +81,13 @@ class AndroidPhoneSensorSource(
     /**
      * Exposes the samplingPeriodUs value.
      */
-    private val samplingPeriodUs: Int = SensorManager.SENSOR_DELAY_GAME,
+    private val samplingPeriodUs: Int = 5_000,
     /**
      * Exposes the mounting value.
      */
     private val mounting: AndroidPhoneSensorMounting =
         AndroidPhoneSensorMounting.SCREEN_UP_TOP_FORWARD,
+    private val estimationConfig: StateEstimationConfig = StateEstimationConfig(),
 ) : Closeable {
     /**
      * Exposes the sensorManager value.
@@ -103,6 +108,10 @@ class AndroidPhoneSensorSource(
      * Stores the mutable started value.
      */
     private var started = false
+    private var sensorThread: HandlerThread? = null
+    private var sensorHandler: Handler? = null
+    private var sessionStartedAtNanos = 0L
+    private val latestSensorTimes = mutableMapOf<Int, Long>()
     /**
      * Stores the mutable lastEvent value.
      */
@@ -115,8 +124,12 @@ class AndroidPhoneSensorSource(
     private val listener = object : SensorEventListener {
         /** Converts one Android sensor event into the corresponding [PhoneSensorSnapshot] field. */
         override fun onSensorChanged(event: SensorEvent) {
+            synchronized(this@AndroidPhoneSensorSource) {
+            if (!started || event.timestamp < sessionStartedAtNanos) return
+            if (latestSensorTimes[event.sensor.type]?.let { event.timestamp <= it } == true) return
             if (event.accuracy == SensorManager.SENSOR_STATUS_UNRELIABLE) return
             if (event.values.isEmpty() || event.values.any { !it.isFinite() }) return
+            if (event.sensor.type != Sensor.TYPE_PRESSURE && event.values.size < 3) return
             if (event.sensor.type == Sensor.TYPE_PRESSURE && event.values[0] <= 0f) return
             val timestampedBodyVector = { values: FloatArray ->
                 TimedSensorValue(
@@ -128,6 +141,8 @@ class AndroidPhoneSensorSource(
                         ),
                     ),
                     timestampNanos = event.timestamp,
+                    standardDeviation = if (event.sensor.type == Sensor.TYPE_GYROSCOPE)
+                        estimationConfig.gyroStandardDeviationRadPerSecond else null,
                 )
             }
             latest = when (event.sensor.type) {
@@ -157,6 +172,11 @@ class AndroidPhoneSensorSource(
                                     mounting.bodyFromDeviceRotation.inverse()
                                 ).normalized(),
                             timestampNanos = event.timestamp,
+                            // Rotation-vector index 4 is a provider heading-accuracy bound in
+                            // radians, not another quaternion element. Unknown does not mean zero.
+                            standardDeviation = maxOf(estimationConfig.attitudeStandardDeviationRadians,
+                                event.values.getOrNull(4)?.toDouble()?.takeIf { it > 0.0 }
+                                    ?: estimationConfig.attitudeStandardDeviationRadians),
                         ),
                     )
                 }
@@ -168,11 +188,26 @@ class AndroidPhoneSensorSource(
                 )
                 else -> latest
             }
+            latestSensorTimes[event.sensor.type] = event.timestamp
             mutableFrame.value = AndroidPhoneSensorFrame(event.timestamp, latest)
+            }
         }
 
-        /** Accuracy changes are intentionally ignored; consumers can add policy above this source. */
-        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+        /** Invalid accuracy revokes that observation; held samples must not hide a quality loss. */
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
+            if (accuracy != SensorManager.SENSOR_STATUS_UNRELIABLE) return
+            synchronized(this@AndroidPhoneSensorSource) {
+                latest = when (sensor?.type) {
+                    Sensor.TYPE_ACCELEROMETER -> latest.copy(accelerationBodyMps2 = null)
+                    Sensor.TYPE_GYROSCOPE -> latest.copy(angularVelocityBodyRadPerSecond = null)
+                    Sensor.TYPE_MAGNETIC_FIELD -> latest.copy(magneticFieldBodyMicroTesla = null)
+                    Sensor.TYPE_ROTATION_VECTOR -> latest.copy(attitudeBodyToNed = null)
+                    Sensor.TYPE_PRESSURE -> latest.copy(pressureHectopascal = null)
+                    else -> latest
+                }
+                mutableFrame.value = mutableFrame.value.copy(snapshot = latest)
+            }
+        }
     }
 
     /** Registers all supported phone sensors and records the result in the flight black box. */
@@ -180,6 +215,10 @@ class AndroidPhoneSensorSource(
     fun start() {
         if (started) return
         started = true
+        sessionStartedAtNanos = SystemClock.elapsedRealtimeNanos()
+        latestSensorTimes.clear()
+        sensorThread = HandlerThread("ShahbazSensors", Process.THREAD_PRIORITY_MORE_FAVORABLE).also { it.start() }
+        sensorHandler = Handler(requireNotNull(sensorThread).looper)
         latest = PhoneSensorSnapshot()
         mutableFrame.value = AndroidPhoneSensorFrame(0L, latest)
         lastEvent = FlightBlackBox.record(
@@ -201,6 +240,11 @@ class AndroidPhoneSensorSource(
         if (!started) return
         started = false
         sensorManager.unregisterListener(listener)
+        sensorThread?.quitSafely()
+        sensorThread = null
+        sensorHandler = null
+        latest = PhoneSensorSnapshot()
+        mutableFrame.value = AndroidPhoneSensorFrame(0L, latest)
         lastEvent = FlightBlackBox.record(
             type = FbbEventType.LIFECYCLE,
             description = "AndroidPhoneSensorSource.close()",
@@ -212,7 +256,7 @@ class AndroidPhoneSensorSource(
     /** Registers a single Android sensor [type] when present. */
     private fun register(type: Int) {
         val sensor = sensorManager.getDefaultSensor(type) ?: return
-        val registered = sensorManager.registerListener(listener, sensor, samplingPeriodUs)
+        val registered = sensorManager.registerListener(listener, sensor, samplingPeriodUs, 0, sensorHandler)
         FlightBlackBox.record(
             type = if (registered) FbbEventType.VALUE else FbbEventType.WARNING,
             description = "Android phone sensor registration",

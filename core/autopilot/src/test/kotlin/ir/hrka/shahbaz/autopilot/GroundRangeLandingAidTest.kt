@@ -17,6 +17,46 @@ class GroundRangeLandingAidTest {
     )
 
     @Test
+    fun `replaying an acquisition cannot reduce its accepted timing uncertainty`() {
+        val aid = GroundRangeLandingAid(config)
+        val original = observation(1.5, 1_000.ms).copy(timestampUncertaintyNanos = 100.ms)
+        assertEquals(LandingRangeAidState.ACQUIRING, decision(aid, 1_000.ms, original).state)
+        val replay = decision(aid, 1_151.ms, original.copy(timestampUncertaintyNanos = 0L))
+        assertEquals(GroundRangeRejection.STALE_OR_FUTURE, replay.rejection)
+        assertFalse(replay.controlsGroundRelativeHeight)
+    }
+
+    @Test
+    fun `a recovered range sample does not report a velocity across an unobserved gap`() {
+        val aid = engagedAid()
+        val recovered = decision(aid, 1_400.ms, observation(1.4, 1_400.ms))
+        assertEquals(LandingRangeAidState.ACTIVE, recovered.state)
+        assertNull(recovered.verticalVelocityMetersPerSecond)
+        assertEquals(0.0, recovered.descentFeedForwardMetersPerSecond, 0.0)
+        val next = decision(aid, 1_450.ms, observation(1.39, 1_450.ms))
+        assertEquals(-0.2, next.verticalVelocityMetersPerSecond!!, 1e-9)
+    }
+
+    @Test
+    fun `range clock uncertainty consumes freshness budget without overflow`() {
+        val aid = GroundRangeLandingAid(config)
+        val accepted = decision(aid, 1_000.ms, observation(1.5, 900.ms).copy(
+            timestampUncertaintyNanos = 150.ms,
+        ))
+        assertEquals(LandingRangeAidState.ACQUIRING, accepted.state)
+        listOf(151.ms, Long.MAX_VALUE).forEach { uncertainty ->
+            val rejected = decision(aid, 1_000.ms, observation(1.5, 900.ms).copy(
+                timestampUncertaintyNanos = uncertainty,
+            ))
+            assertEquals(GroundRangeRejection.STALE_OR_FUTURE, rejected.rejection)
+            assertFalse(rejected.controlsGroundRelativeHeight)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            observation(1.5, 900.ms).copy(timestampUncertaintyNanos = -1L)
+        }
+    }
+
+    @Test
     fun `first fresh sample at exactly two metres immediately transfers height ownership`() {
         val output = decision(
             GroundRangeLandingAid(config),
@@ -54,7 +94,7 @@ class GroundRangeLandingAidTest {
         assertEquals(LandingRangeAidState.ACTIVE, engaged.state)
         assertTrue(engaged.controlsGroundRelativeHeight)
         assertTrue(engaged.controlsFinalDescent)
-        assertEquals(1.48, engaged.targetVerticalDistanceMeters!!, TOLERANCE)
+        assertEquals(1.50, engaged.targetVerticalDistanceMeters!!, TOLERANCE)
         assertEquals(-0.2, engaged.verticalVelocityMetersPerSecond!!, TOLERANCE)
     }
 
@@ -63,7 +103,7 @@ class GroundRangeLandingAidTest {
         val aid = engagedAid()
 
         val advancing = decision(aid, 1_200.ms, observation(1.43, 1_200.ms))
-        assertEquals(1.455, advancing.targetVerticalDistanceMeters!!, TOLERANCE)
+        assertEquals(1.475, advancing.targetVerticalDistanceMeters!!, TOLERANCE)
         assertEquals(-0.5, advancing.verticalVelocityMetersPerSecond!!, TOLERANCE)
         assertEquals(
             config.finalDescentRateMetersPerSecond,
@@ -71,7 +111,12 @@ class GroundRangeLandingAidTest {
             0.0,
         )
 
-        val atClearance = decision(aid, 10_000.ms, observation(0.15, 10_000.ms), lead = 3.0)
+        // Continue with distinct observations; a multi-second callback gap is not descent time.
+        var atClearance = advancing
+        for (millis in 1_300..7_300 step 100) {
+            val range = (1.43 - (millis - 1_200) / 1_000.0 * 0.25).coerceAtLeast(0.15)
+            atClearance = decision(aid, millis.ms, observation(range, millis.ms), lead = 3.0)
+        }
         assertEquals(
             config.touchdownGroundRangeMeters,
             atClearance.targetVerticalDistanceMeters!!,
@@ -85,14 +130,13 @@ class GroundRangeLandingAidTest {
     fun `trajectory target cannot lead the measured surface by more than configured distance`() {
         val aid = engagedAid()
 
-        val output = decision(
-            aid,
-            now = 5_100.ms,
-            observation = observation(1.40, 5_100.ms),
-            lead = 0.10,
-        )
+        var output = decision(aid, 1_200.ms, observation(1.40, 1_200.ms), lead = 0.10)
+        for (millis in 1_300..5_100 step 100) {
+            output = decision(aid, millis.ms, observation(1.40, millis.ms), lead = 0.10)
+        }
 
         assertEquals(1.30, output.targetVerticalDistanceMeters!!, TOLERANCE)
+        assertEquals(0.0, output.descentFeedForwardMetersPerSecond, 0.0)
     }
 
     @Test
@@ -153,17 +197,41 @@ class GroundRangeLandingAidTest {
     fun `recovery rebases descent time instead of catching up through invalid interval`() {
         val aid = engagedAid()
         val beforeLoss = decision(aid, 1_200.ms, observation(1.43, 1_200.ms))
-        assertEquals(1.455, beforeLoss.targetVerticalDistanceMeters!!, TOLERANCE)
+        assertEquals(1.475, beforeLoss.targetVerticalDistanceMeters!!, TOLERANCE)
 
         assertEquals(
             LandingRangeAidState.HOLDING_FOR_VALID_RANGE,
             decision(aid, 2_200.ms, null).state,
         )
         val recovered = decision(aid, 2_250.ms, observation(1.42, 2_250.ms))
-        assertEquals(1.455, recovered.targetVerticalDistanceMeters!!, TOLERANCE)
+        assertEquals(1.475, recovered.targetVerticalDistanceMeters!!, TOLERANCE)
+        assertEquals(0.0, recovered.descentFeedForwardMetersPerSecond, 0.0)
+        val duplicateRecovery = decision(aid, 2_251.ms, observation(1.42, 2_250.ms))
+        assertEquals(0.0, duplicateRecovery.descentFeedForwardMetersPerSecond, 0.0)
 
         val resumed = decision(aid, 2_350.ms, observation(1.40, 2_350.ms))
-        assertEquals(1.430, resumed.targetVerticalDistanceMeters!!, TOLERANCE)
+        assertEquals(1.450, resumed.targetVerticalDistanceMeters!!, TOLERANCE)
+    }
+
+    @Test
+    fun `source gap without missing callback cannot advance descent target`() {
+        val aid = engagedAid()
+        val before = decision(aid, 1_200.ms, observation(1.43, 1_200.ms))
+        val afterGap = decision(aid, 3_200.ms, observation(1.42, 3_200.ms))
+        assertEquals(before.targetVerticalDistanceMeters, afterGap.targetVerticalDistanceMeters)
+        assertEquals(0.0, afterGap.descentFeedForwardMetersPerSecond, 0.0)
+        val resumed = decision(aid, 3_300.ms, observation(1.41, 3_300.ms))
+        assertEquals(before.targetVerticalDistanceMeters!! - 0.025, resumed.targetVerticalDistanceMeters!!, TOLERANCE)
+    }
+
+    @Test
+    fun `acquisition range noise does not move arrested descent target`() {
+        val aid = GroundRangeLandingAid(config)
+        val first = decision(aid, 1_000.ms, observation(1.50, 1_000.ms))
+        val second = decision(aid, 1_050.ms, observation(1.53, 1_050.ms))
+        val third = decision(aid, 1_100.ms, observation(1.48, 1_100.ms))
+        assertEquals(first.targetVerticalDistanceMeters, second.targetVerticalDistanceMeters)
+        assertEquals(first.targetVerticalDistanceMeters, third.targetVerticalDistanceMeters)
     }
 
     @Test

@@ -193,6 +193,8 @@ data class PhoneLocationFix(
     val coordinate: GeoCoordinate,
     val horizontalAccuracyMeters: Double?,
     val observedAtElapsedRealtimeNanos: Long,
+    /** Provider-reported 68% timestamp uncertainty, rounded upward to whole nanoseconds. */
+    val timestampUncertaintyNanos: Long = 0L,
 ) {
     init {
         require(
@@ -200,8 +202,18 @@ data class PhoneLocationFix(
                 horizontalAccuracyMeters.isFinite() && horizontalAccuracyMeters >= 0.0,
         )
         require(observedAtElapsedRealtimeNanos > 0L)
+        require(timestampUncertaintyNanos >= 0L)
     }
 }
+
+/** One clock domain, strictly advancing observations; callback time cannot renew a cached fix. */
+internal fun isUsableLocationObservation(
+    observedAtNanos: Long,
+    nowNanos: Long,
+    previousObservedAtNanos: Long?,
+): Boolean = observedAtNanos > 0L && observedAtNanos <= nowNanos &&
+    nowNanos - observedAtNanos <= 1_500_000_000L &&
+    (previousObservedAtNanos == null || observedAtNanos > previousObservedAtNanos)
 
 /** Stable reason why the altitude-step Next action is currently fail-closed. */
 enum class FlightPlanConfirmationBlocker {

@@ -318,6 +318,176 @@ class PointToPointAutopilotTest {
     }
 
     @Test
+    fun `target settling requires advancing estimated evidence and restarts after loop outage`() {
+        val harness = MissionHarness()
+        harness.launchToTakeoff(observeAirborne = true)
+        val target = Vector3d(0.0, 0.0, -harness.plan.targetAltitudeAboveOriginMeters)
+        val frozenAt = harness.now + 1L.ms
+        repeat(20) {
+            val frozen = harness.step(
+                position = target,
+                targetStatus = ControlTargetStatus.REACHED,
+                estimateTransform = { estimate ->
+                    estimate.copy(
+                        horizontalPositionObservedAtNanos = frozenAt,
+                        horizontalVelocityObservedAtNanos = frozenAt,
+                        altitudeObservedAtNanos = frozenAt,
+                        verticalVelocityObservedAtNanos = frozenAt,
+                    )
+                },
+            )
+            assertEquals(AutopilotPhase.TAKEOFF, frozen.snapshot.phase)
+        }
+        val afterOutage = harness.step(
+            deltaMillis = harness.config.commandValidityMillis + 1L,
+            position = target,
+            targetStatus = ControlTargetStatus.REACHED,
+        )
+        assertEquals(AutopilotPhase.TAKEOFF, afterOutage.snapshot.phase)
+        val confirmed = harness.step(
+            deltaMillis = harness.config.targetSettleMillis,
+            position = target,
+            targetStatus = ControlTargetStatus.REACHED,
+        )
+        assertEquals(AutopilotPhase.CRUISE, confirmed.snapshot.phase)
+    }
+
+    @Test
+    fun `hundred metre climb phase remains latched after small altitude fluctuations`() {
+        val harness = MissionHarness(plan = validPlan(targetAltitudeMeters = 100.0))
+        harness.launchToTakeoff(observeAirborne = true)
+        val cruise = harness.settleCurrentTarget(Vector3d(0.0, 0.0, -100.0), 100.0)
+        assertEquals(AutopilotPhase.CRUISE, cruise.snapshot.phase)
+        listOf(99.8, 100.1, 100.2, 99.95, 100.03).forEach { altitude ->
+            val output = harness.step(
+                position = Vector3d(0.0, 0.0, -altitude),
+                altitudeMeters = altitude,
+                targetStatus = ControlTargetStatus.TRACKING,
+            )
+            assertEquals(AutopilotPhase.CRUISE, output.snapshot.phase)
+        }
+    }
+
+    @Test
+    fun `uncertain corridor position cannot be reported inside a fixed route envelope`() {
+        val harness = MissionHarness()
+        harness.enterCruise()
+        val output = harness.step(
+            position = Vector3d(0.0, 39.0, -20.0),
+            estimateTransform = { it.copy(horizontalPositionStandardDeviationMeters = 1.0) },
+        )
+        assertEquals(AutopilotPhase.RETURN_CLIMB, output.snapshot.phase)
+        assertTrue(AutopilotIssueCode.ROUTE_CORRIDOR_EXCEEDED in output.snapshot.issueCodes())
+
+        val unknown = MissionHarness()
+        unknown.enterCruise()
+        val unavailable = unknown.step(
+            estimateTransform = { it.copy(horizontalPositionStandardDeviationMeters = null) },
+        )
+        assertTrue(AutopilotIssueCode.STATE_ESTIMATE_UNRELIABLE in unavailable.snapshot.issueCodes())
+        assertEquals(AutopilotPhase.RETURN_CLIMB, unavailable.snapshot.phase)
+    }
+
+    @Test
+    fun `return bearing is not changed by noisy coordinates near the origin`() {
+        val harness = MissionHarness()
+        harness.enterCruise()
+        val initial = harness.step(
+            request = AutopilotRequest.ABORT,
+            position = Vector3d(0.1, 0.0, -20.0),
+        )
+        val yaw = (initial.flightControlCommand!!.setpoint as PositionControlTarget).yawNedRadians
+        val noisy = harness.step(position = Vector3d(-0.1, 0.1, -20.0))
+        assertEquals(yaw, (noisy.flightControlCommand!!.setpoint as PositionControlTarget).yawNedRadians)
+    }
+
+    @Test
+    fun `touchdown cannot use stale horizontal motion or uncertain filtered range velocity`() {
+        val harness = MissionHarness(config = fastConfig().copy(requireGroundRangeForTouchdown = true))
+        harness.enterLanding(observeAirborne = true)
+        val destination = harness.destinationLocal()
+        repeat(3) {
+            harness.step(position = destination, groundRangeDistanceMeters = 0.2)
+        }
+        harness.step(deltaMillis = 2_000L, position = destination, groundRangeDistanceMeters = 0.2)
+        repeat(2) {
+            val stale = harness.step(
+                deltaMillis = 10L,
+                position = destination,
+                groundRangeDistanceMeters = 0.2,
+                landingState = LandedState.ON_GROUND,
+                estimateTransform = { estimate ->
+                    estimate.copy(horizontalVelocityObservedAtNanos = harness.now - 1_501L.ms)
+                },
+            )
+            assertEquals(AutopilotPhase.LANDING, stale.snapshot.phase)
+            val uncertain = harness.step(
+                deltaMillis = 10L,
+                position = destination,
+                groundRangeDistanceMeters = 0.2,
+                landingState = LandedState.ON_GROUND,
+                estimateTransform = { estimate ->
+                    estimate.copy(groundRelativeVerticalVelocityStandardDeviationMetersPerSecond = 1.0)
+                },
+            )
+            assertEquals(AutopilotPhase.LANDING, uncertain.snapshot.phase)
+        }
+        // Noisy optical derivatives are not landing-speed decisions: the shared estimator owns it.
+        harness.step(
+            position = destination,
+            groundRangeDistanceMeters = 0.24,
+            landingState = LandedState.ON_GROUND,
+        )
+        val confirmed = harness.step(
+            deltaMillis = 10L,
+            position = destination,
+            groundRangeDistanceMeters = 0.18,
+            landingState = LandedState.ON_GROUND,
+        )
+        assertEquals(AutopilotPhase.DISARMING, confirmed.snapshot.phase)
+    }
+
+    @Test
+    fun `preflight range timing uncertainty cannot disagree with controller freshness`() {
+        val plan = validPlan()
+        val now = 5_000L.ms
+        assertPreflightCodes(
+            plan,
+            readyInput(
+                plan,
+                now,
+                groundRange = AutopilotGroundRangeObservation(
+                    distanceMeters = 0.2,
+                    signalQualityPercent = 100,
+                    observedAtNanos = now - 100L.ms,
+                    timestampUncertaintyNanos = 151L.ms,
+                ),
+            ),
+            AutopilotIssueCode.GROUND_RANGE_UNUSABLE,
+        )
+    }
+
+    @Test
+    fun `navigation timestamp uncertainty consumes the preflight freshness budget`() {
+        val plan = validPlan()
+        val now = 5_000L.ms
+        assertPreflightCodes(
+            plan,
+            readyInput(
+                plan,
+                now,
+                navigationFix = AutopilotNavigationFix(
+                    plan.origin,
+                    1.0,
+                    now - 1_000L.ms,
+                    timestampUncertaintyNanos = 501L.ms,
+                ),
+            ),
+            AutopilotIssueCode.NAVIGATION_FIX_STALE,
+        )
+    }
+
+    @Test
     fun `normal mission progresses through takeoff cruise touchdown disarm and completion`() {
         val harness = MissionHarness()
 
@@ -845,7 +1015,7 @@ class PointToPointAutopilotTest {
         assertEquals(LandingRangeAidState.ACTIVE, active.snapshot.landingRangeAidState)
         val target = active.groundRelativeTarget()
         assertVectorEquals(destination, target.horizontalPositionNedMeters)
-        assertEquals(1.98, target.heightAboveGroundMeters, 0.000001)
+        assertEquals(2.0, target.heightAboveGroundMeters, 0.000001)
         assertEquals(
             config.finalDescentRateMetersPerSecond,
             target.descentRateFeedForwardMetersPerSecond,
@@ -1230,6 +1400,7 @@ class PointToPointAutopilotTest {
             trackingSequence = trackingSequence,
             targetStatus = targetStatus,
             includeLastOutput = includeLastOutput,
+            groundRange = groundRange,
         ),
         navigationFix = navigationFix,
         landingObservation = landingObservation,
@@ -1250,6 +1421,7 @@ class PointToPointAutopilotTest {
         trackingSequence: Long?,
         targetStatus: ControlTargetStatus,
         includeLastOutput: Boolean,
+        groundRange: AutopilotGroundRangeObservation?,
     ): FlightControllerSnapshot {
         val estimate = VehicleStateEstimate(
             localReference = if (reference == null) {
@@ -1282,6 +1454,17 @@ class PointToPointAutopilotTest {
             velocityObservedAtNanos = if (localVelocity == null) null else now,
             horizontalPositionObservedAtNanos = if (localPosition == null) null else now,
             horizontalVelocityObservedAtNanos = if (localVelocity == null) null else now,
+            // Deterministic fixture truth is exact. Production adapters must retain unknown sigma.
+            altitudeStandardDeviationMeters = 0.0,
+            verticalVelocityStandardDeviationMetersPerSecond = 0.0,
+            horizontalPositionStandardDeviationMeters = 0.0,
+            horizontalVelocityStandardDeviationMetersPerSecond = 0.0,
+            heightAboveGroundMeters = groundRange?.distanceMeters,
+            groundRelativeVerticalVelocityMetersPerSecond = groundRange?.let { 0.0 },
+            groundRangeObservedAtNanos = groundRange?.observedAtNanos,
+            groundRelativeVerticalVelocityObservedAtNanos = groundRange?.observedAtNanos,
+            groundRangeStandardDeviationMeters = groundRange?.let { 0.0 },
+            groundRelativeVerticalVelocityStandardDeviationMetersPerSecond = groundRange?.let { 0.0 },
         )
         val lastOutput = if (includeLastOutput) {
             FlightControllerOutput(
@@ -1325,6 +1508,7 @@ class PointToPointAutopilotTest {
             targetStatus: ControlTargetStatus = ControlTargetStatus.TRACKING,
             trackLatestCommand: Boolean = true,
             trackedSequence: Long? = null,
+            estimateTransform: (VehicleStateEstimate) -> VehicleStateEstimate = { it },
         ): AutopilotOutput {
             now += deltaMillis.ms
             val sequence = if (trackLatestCommand) {
@@ -1362,7 +1546,13 @@ class PointToPointAutopilotTest {
                     trackingSequence = sequence,
                     targetStatus = targetStatus,
                     includeLastOutput = sequence != null,
-                ),
+                ).let { input ->
+                    input.copy(
+                        flightController = input.flightController.copy(
+                            estimate = estimateTransform(input.flightController.estimate),
+                        ),
+                    )
+                },
                 request,
             )
             lastOutput = output

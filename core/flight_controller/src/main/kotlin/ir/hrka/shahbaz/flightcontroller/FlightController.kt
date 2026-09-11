@@ -83,6 +83,7 @@ private class DefaultFlightController(
      * Exposes the rateController value.
      */
     private val rateController = RateController(config)
+    private val targetTracker = ControlTargetTracker(config)
     /**
      * Exposes the allocator value.
      */
@@ -208,7 +209,7 @@ private class DefaultFlightController(
         if (armingState == FlightControllerArmingState.ARMED && activeCommand != null) {
             tracking = tracking.copy(
                 commandSequence = activeCommand.sequence,
-                targetStatus = targetStatus(activeCommand.setpoint, tracking),
+                targetStatus = targetTracker.update(activeCommand.setpoint, tracking, lastEstimate),
             )
         }
 
@@ -845,6 +846,7 @@ private class DefaultFlightController(
             measuredRates = measuredRates,
             dtSeconds = dtSeconds,
             allowIntegral = !previousMotorSaturated,
+            measurementTimestampNanos = estimate.angularVelocityObservedAtNanos,
         )
         return ControllerComputation(
             controllerSetpoints = ControllerSetpoints(
@@ -873,39 +875,6 @@ private class DefaultFlightController(
     /** Applies armed-flight throttle policy. */
     private fun commandedThrottle(thrust: CollectiveThrust): Double =
         thrust.normalized.coerceIn(config.minimumFlyingThrottle, config.maximumFlyingThrottle)
-
-    /** Classifies primitive completion without selecting any follow-up target. */
-    private fun targetStatus(
-        setpoint: FlightControlSetpoint,
-        tracking: ControlTracking,
-    ): ControlTargetStatus {
-        val reached = when (setpoint) {
-            is RateControlTarget ->
-                tracking.rateErrorRadPerSecond.maxAbsComponent() <= config.rateTargetToleranceRadPerSecond
-            is AttitudeControlTarget ->
-                tracking.attitudeErrorRadians.norm() <= config.attitudeTargetToleranceRadians &&
-                    tracking.rateErrorRadPerSecond.maxAbsComponent() <= config.rateTargetToleranceRadPerSecond
-            is AltitudeControlTarget ->
-                kotlin.math.abs(tracking.altitudeErrorMeters ?: Double.POSITIVE_INFINITY) <=
-                    config.altitudeTargetToleranceMeters &&
-                    kotlin.math.abs(tracking.velocityErrorNedMetersPerSecond?.z ?: Double.POSITIVE_INFINITY) <=
-                    config.velocityTargetToleranceMetersPerSecond
-            is PositionControlTarget ->
-                (tracking.positionErrorNedMeters?.norm() ?: Double.POSITIVE_INFINITY) <=
-                    config.positionTargetToleranceMeters &&
-                    (tracking.velocityErrorNedMetersPerSecond?.norm() ?: Double.POSITIVE_INFINITY) <=
-                    config.velocityTargetToleranceMetersPerSecond
-            is GroundRelativePositionControlTarget ->
-                (tracking.positionErrorNedMeters?.norm() ?: Double.POSITIVE_INFINITY) <=
-                    config.positionTargetToleranceMeters &&
-                    (tracking.velocityErrorNedMetersPerSecond?.norm() ?: Double.POSITIVE_INFINITY) <=
-                    config.velocityTargetToleranceMetersPerSecond
-            is VelocityControlTarget ->
-                (tracking.velocityErrorNedMetersPerSecond?.norm() ?: Double.POSITIVE_INFINITY) <=
-                    config.velocityTargetToleranceMetersPerSecond
-        }
-        return if (reached) ControlTargetStatus.REACHED else ControlTargetStatus.TRACKING
-    }
 
     /** Builds non-active tracking status from command and capability failures. */
     private fun inactiveTracking(
@@ -937,6 +906,7 @@ private class DefaultFlightController(
     private fun resetControlLoops() {
         positionController.reset()
         rateController.reset()
+        targetTracker.reset()
         previousMotorSaturated = false
     }
 

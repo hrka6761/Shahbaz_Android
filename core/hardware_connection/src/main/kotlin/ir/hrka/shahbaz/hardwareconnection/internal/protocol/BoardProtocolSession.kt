@@ -7,6 +7,8 @@ import ir.hrka.shahbaz.hardwareconnection.BoardMotorPulse
  * Documents the BoardProtocolSession type and the role it plays in this module.
  */
 internal class BoardProtocolSession(
+    /** Assumed relative oscillator bound; validate against the actual phone/board pair. */
+    private val maximumClockDriftPartsPerMillion: UInt = 100u,
     /**
      * Exposes the monotonicMicros value.
      */
@@ -57,7 +59,23 @@ internal class BoardProtocolSession(
     private data class TimeMapping(
         val deviceReferenceUs: ULong,
         val hostReferenceUs: ULong,
+        val roundTripUncertaintyUs: ULong,
     )
+
+    /**
+     * Full asymmetric transport-delay bound, not a measured sensor standard deviation.
+     * The mapping uses the earliest possible acquisition time; round-trip asymmetry is unknown.
+     * Add oscillator drift since synchronization and the millisecond public-time quantization.
+     */
+    fun telemetryTimestampUncertaintyNanos(receivedHostUs: ULong): Long {
+        val mapping = requireCurrentTimeMapping("SensorSample")
+        val elapsedUs = if (receivedHostUs >= mapping.hostReferenceUs) {
+            receivedHostUs - mapping.hostReferenceUs
+        } else 0uL
+        val driftUs = elapsedUs.toDouble() * maximumClockDriftPartsPerMillion.toDouble() / 1_000_000.0
+        val boundNanos = (mapping.roundTripUncertaintyUs.toDouble() + driftUs + 1_000.0) * 1_000.0
+        return kotlin.math.ceil(boundNanos).coerceAtMost(Long.MAX_VALUE.toDouble()).toLong()
+    }
 
     var attached: Boolean = false
         private set
@@ -327,6 +345,7 @@ internal class BoardProtocolSession(
             // a response delayed in Android scheduling from projecting immediately-following
             // DeviceInfo/telemetry timestamps into the future.
             hostReferenceUs = pending + deviceProcessingUs,
+            roundTripUncertaintyUs = hostRoundTripUs - deviceProcessingUs,
         )
         return timeSync.sessionToken
     }

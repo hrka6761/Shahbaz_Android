@@ -35,8 +35,8 @@ internal class PointToPointAutopilot(
     private var nextCommandSequence = 0L
     private var lastIssuedCommandSequence: Long? = null
     private var lastIssuedCommandPhase: AutopilotPhase? = null
-    private var reachedSinceNanos: Long? = null
-    private var touchdownSinceNanos: Long? = null
+    private val targetDwell = SourceEvidenceDwell()
+    private val touchdownDwell = SourceEvidenceDwell()
     private var everArmed = false
     private var airborneObserved = false
     private var abortingToOrigin = false
@@ -45,6 +45,7 @@ internal class PointToPointAutopilot(
     private var missionTimeoutHandled = false
     private var phaseTimeoutHandledForStartNanos: Long? = null
     private var returnClimbHorizontal = Vector3d.ZERO
+    private var returnYawRadians: Double? = null
     private var landingHorizontal = Vector3d.ZERO
     private var landingInitialAltitudeMeters = 0.0
     private var phaseMotion: PhaseMotion? = null
@@ -56,12 +57,14 @@ internal class PointToPointAutopilot(
     private var lastIssuedTargetFinal = false
     private var latchedIssues: List<AutopilotIssue> = emptyList()
     private var activeTarget: Vector3d? = null
+    // Both inputs are immutable; avoid repeated geodesic work on every standby loop iteration.
+    private val missionValidationIssues = validateMission()
 
     private val mutableSnapshot = MutableStateFlow(
         AutopilotSnapshot(
             phase = phase,
             flightPlan = flightPlan,
-            issues = validateMission(),
+            issues = missionValidationIssues,
         ),
     )
     override val snapshot: StateFlow<AutopilotSnapshot> = mutableSnapshot.asStateFlow()
@@ -115,7 +118,7 @@ internal class PointToPointAutopilot(
         }
 
         if (phase == AutopilotPhase.CRUISE || phase == AutopilotPhase.LANDING) {
-            routeCorridorIssue(input.flightController)?.let { corridorIssue ->
+            routeCorridorIssue(input)?.let { corridorIssue ->
                 containInFlightSafetyLoss(input, listOf(corridorIssue))
             }
         }
@@ -129,7 +132,7 @@ internal class PointToPointAutopilot(
         val now = input.timestampNanos
         when (phase) {
             AutopilotPhase.STANDBY -> if (request == AutopilotRequest.START) {
-                val missionIssues = validateMission()
+                val missionIssues = missionValidationIssues
                 if (missionIssues.isEmpty()) {
                     missionStartedAtNanos = now
                     abortingToOrigin = false
@@ -236,7 +239,7 @@ internal class PointToPointAutopilot(
         val now = input.timestampNanos
         val setpoint = setpoint(input)
         val dynamicIssues = when (phase) {
-            AutopilotPhase.STANDBY -> validateMission()
+            AutopilotPhase.STANDBY -> missionValidationIssues
             AutopilotPhase.PREFLIGHT -> preflightIssues(input)
             AutopilotPhase.LANDING -> landingRangeIssue(input)?.let(::listOf).orEmpty()
             else -> emptyList()
@@ -283,7 +286,7 @@ internal class PointToPointAutopilot(
         val yaw = when (phase) {
             AutopilotPhase.RETURN_CLIMB,
             AutopilotPhase.RETURNING,
-            -> yawTowardOrigin(input.flightController)
+            -> returnYawRadians
             else -> routeYaw
         }
         val target = when (phase) {
@@ -554,15 +557,21 @@ internal class PointToPointAutopilot(
                 AutopilotIssueCode.NAVIGATION_FIX_MISSING,
                 "A live absolute navigation fix is required",
             )
-            !isFresh(fix.observedAtNanos, now, config.maximumNavigationAgeMillis) -> issues += issue(
+            !isFresh(
+                fix.observedAtNanos,
+                now,
+                config.maximumNavigationAgeMillis,
+                fix.timestampUncertaintyNanos,
+            ) -> issues += issue(
                 AutopilotIssueCode.NAVIGATION_FIX_STALE,
-                "The absolute navigation fix is stale or from the future",
+                "The absolute navigation fix is stale, from the future, or has excessive timing uncertainty",
             )
             fix.horizontalAccuracyMeters > config.maximumNavigationAccuracyMeters -> issues += issue(
                 AutopilotIssueCode.NAVIGATION_FIX_INACCURATE,
                 "Navigation accuracy is ${fix.horizontalAccuracyMeters}m",
             )
-            wgs84GeodesicDistanceMeters(fix.coordinate, flightPlan.origin) >
+            wgs84GeodesicDistanceMeters(fix.coordinate, flightPlan.origin) +
+                fix.horizontalAccuracyMeters >
                 config.maximumOriginErrorMeters -> issues += issue(
                 AutopilotIssueCode.AIRCRAFT_TOO_FAR_FROM_ORIGIN,
                 "The aircraft is not within ${config.maximumOriginErrorMeters}m of the saved origin",
@@ -650,10 +659,16 @@ internal class PointToPointAutopilot(
             "A live downward rangefinder sample is required before autonomous arming",
         )
         val now = input.timestampNanos
-        if (!isFresh(observation.observedAtNanos, now, config.maximumGroundRangeAgeMillis)) {
+        if (!isFresh(
+                observation.observedAtNanos,
+                now,
+                config.maximumGroundRangeAgeMillis,
+                observation.timestampUncertaintyNanos,
+            )
+        ) {
             return issue(
                 AutopilotIssueCode.GROUND_RANGE_UNUSABLE,
-                "The downward rangefinder sample is stale or from the future",
+                "The downward rangefinder sample is stale, from the future, or has excessive timing uncertainty",
             )
         }
         if (observation.signalQualityPercent < config.groundRangeMinimumQualityPercent) {
@@ -820,6 +835,8 @@ internal class PointToPointAutopilot(
         landingCommittedToTouchdown = false
         latchIssues(causes)
         returnClimbHorizontal = Vector3d(position.x, position.y, 0.0)
+        // A return bearing belongs to the leg, not each noisy coordinate near its endpoint.
+        returnYawRadians = yawTowardOrigin(input.flightController)
         transition(AutopilotPhase.RETURN_CLIMB, input.timestampNanos)
     }
 
@@ -904,15 +921,44 @@ internal class PointToPointAutopilot(
         // NED vectors deliberately remain unused because their z components depend on pressure.
         val position = estimate.horizontalPositionNedMeters
         val velocity = estimate.horizontalVelocityNedMetersPerSecond
+        val confidence = config.estimateConfidenceMultiplier
+        val horizontalPositionMargin = estimate.horizontalPositionStandardDeviationMeters
+            ?.times(confidence) ?: Double.POSITIVE_INFINITY
+        val horizontalVelocityMargin = estimate.horizontalVelocityStandardDeviationMetersPerSecond
+            ?.times(confidence) ?: Double.POSITIVE_INFINITY
+        val rangeMargin = estimate.groundRangeStandardDeviationMeters
+            ?.times(confidence) ?: Double.POSITIVE_INFINITY
+        val rangeVelocityMargin = estimate.groundRelativeVerticalVelocityStandardDeviationMetersPerSecond
+            ?.times(confidence) ?: Double.POSITIVE_INFINITY
         val groundRangeConfirmsProximity = !config.requireGroundRangeForTouchdown ||
             groundRangeDecision.state == LandingRangeAidState.ACTIVE &&
-            (groundRangeDecision.verticalDistanceMeters ?: Double.POSITIVE_INFINITY) <=
+            (estimate.heightAboveGroundMeters ?: Double.POSITIVE_INFINITY) + rangeMargin <=
             config.maximumTouchdownGroundRangeMeters
         val rangeVerticalSpeedSafe = !config.requireGroundRangeForTouchdown ||
             abs(
-                groundRangeDecision.verticalVelocityMetersPerSecond
+                estimate.groundRelativeVerticalVelocityMetersPerSecond
                     ?: Double.POSITIVE_INFINITY,
-            ) <= config.maximumTouchdownVerticalSpeedMetersPerSecond
+            ) + rangeVelocityMargin <= config.maximumTouchdownVerticalSpeedMetersPerSecond
+        val evidenceTimes = listOf(
+            landing.observedAtNanos,
+            estimate.horizontalPositionObservedAtNanos,
+            estimate.horizontalVelocityObservedAtNanos,
+        ) + if (config.requireGroundRangeForTouchdown) {
+            listOf(
+                estimate.groundRangeObservedAtNanos,
+                estimate.groundRelativeVerticalVelocityObservedAtNanos,
+            )
+        } else {
+            emptyList()
+        }
+        val horizontalFresh = listOf(
+            estimate.horizontalPositionObservedAtNanos,
+            estimate.horizontalVelocityObservedAtNanos,
+        ).all { it != null && isFresh(it, now, config.maximumNavigationAgeMillis) }
+        val rangeFresh = !config.requireGroundRangeForTouchdown || listOf(
+            estimate.groundRangeObservedAtNanos,
+            estimate.groundRelativeVerticalVelocityObservedAtNanos,
+        ).all { it != null && isFresh(it, now, config.maximumGroundRangeAgeMillis) }
         val valid = airborneObserved &&
             landing.state == LandedState.ON_GROUND &&
             isFresh(
@@ -921,24 +967,27 @@ internal class PointToPointAutopilot(
                 config.maximumLandingObservationAgeMillis,
             ) &&
             groundRangeConfirmsProximity &&
+            horizontalFresh && rangeFresh &&
             position != null &&
             velocity != null &&
-            hypot(position.x - landingHorizontal.x, position.y - landingHorizontal.y) <=
+            hypot(position.x - landingHorizontal.x, position.y - landingHorizontal.y) +
+            horizontalPositionMargin <=
             config.touchdownHorizontalToleranceMeters &&
-            hypot(velocity.x, velocity.y) <= config.maximumTouchdownHorizontalSpeedMetersPerSecond &&
+            hypot(velocity.x, velocity.y) + horizontalVelocityMargin <=
+            config.maximumTouchdownHorizontalSpeedMetersPerSecond &&
             rangeVerticalSpeedSafe
-        if (!valid) {
-            touchdownSinceNanos = null
-            return false
-        }
-        val observedAt = requireNotNull(landing.observedAtNanos)
-        val firstObservedAt = touchdownSinceNanos ?: observedAt.also { touchdownSinceNanos = it }
-        if (observedAt < firstObservedAt) {
-            touchdownSinceNanos = null
-            return false
-        }
-        return elapsedNanos(observedAt, firstObservedAt) >=
-            millisToNanos(config.touchdownConfirmationMillis)
+        return touchdownDwell.update(
+            nowNanos = now,
+            evidenceAtNanos = if (evidenceTimes.all { it != null }) {
+                evidenceTimes.filterNotNull().minOrNull()
+            } else {
+                null
+            },
+            eligible = valid,
+            durationNanos = millisToNanos(config.touchdownConfirmationMillis),
+            maximumEvidenceGapNanos = millisToNanos(config.maximumNavigationAgeMillis),
+            maximumEvaluationGapNanos = millisToNanos(config.commandValidityMillis),
+        )
     }
 
     private fun targetReachedAndSettled(input: AutopilotInput): Boolean {
@@ -947,12 +996,28 @@ internal class PointToPointAutopilot(
             lastIssuedTargetFinal &&
             tracking?.commandSequence == lastIssuedCommandSequence &&
             tracking?.targetStatus == ControlTargetStatus.REACHED
-        if (!reached) {
-            reachedSinceNanos = null
-            return false
+        val estimate = input.flightController.estimate
+        val horizontalTimes = listOf(
+            estimate.horizontalPositionObservedAtNanos,
+            estimate.horizontalVelocityObservedAtNanos,
+        )
+        val verticalTimes = listOf(
+            estimate.altitudeObservedAtNanos,
+            estimate.verticalVelocityObservedAtNanos,
+        )
+        val fresh = horizontalTimes.all {
+            it != null && isFresh(it, input.timestampNanos, config.maximumNavigationAgeMillis)
+        } && verticalTimes.all {
+            it != null && isFresh(it, input.timestampNanos, config.maximumAltitudeEstimateAgeMillis)
         }
-        val since = reachedSinceNanos ?: input.timestampNanos.also { reachedSinceNanos = it }
-        return elapsedNanos(input.timestampNanos, since) >= millisToNanos(config.targetSettleMillis)
+        return targetDwell.update(
+            nowNanos = input.timestampNanos,
+            evidenceAtNanos = if (fresh) (horizontalTimes + verticalTimes).filterNotNull().minOrNull() else null,
+            eligible = reached && fresh,
+            durationNanos = millisToNanos(config.targetSettleMillis),
+            maximumEvidenceGapNanos = millisToNanos(config.maximumNavigationAgeMillis),
+            maximumEvaluationGapNanos = millisToNanos(config.commandValidityMillis),
+        )
     }
 
     private fun observeLandingDetector(input: AutopilotInput) {
@@ -1062,14 +1127,27 @@ internal class PointToPointAutopilot(
         }
     }
 
-    private fun routeCorridorIssue(controller: FlightControllerSnapshot): AutopilotIssue? {
-        val current = controller.estimate.localPositionNedMeters ?: return null
+    private fun routeCorridorIssue(input: AutopilotInput): AutopilotIssue? {
+        val controller = input.flightController
+        val estimate = controller.estimate
+        val current = estimate.horizontalPositionNedMeters
+        val deviation = estimate.horizontalPositionStandardDeviationMeters
+        val observedAt = estimate.horizontalPositionObservedAtNanos
+        if (
+            current == null || deviation == null || observedAt == null ||
+            !isFresh(observedAt, input.timestampNanos, config.maximumNavigationAgeMillis)
+        ) return issue(
+            AutopilotIssueCode.STATE_ESTIMATE_UNRELIABLE,
+            "The route corridor cannot be verified without fresh position and known uncertainty",
+        )
         val destination = destinationHorizontal(controller) ?: return null
         val distance = distanceToSegmentMeters(current, Vector3d.ZERO, destination)
-        return if (distance > config.routeCorridorRadiusMeters) {
+        val boundedDistance = distance + config.estimateConfidenceMultiplier * deviation
+        return if (boundedDistance > config.routeCorridorRadiusMeters) {
             issue(
                 AutopilotIssueCode.ROUTE_CORRIDOR_EXCEEDED,
-                "Aircraft is ${"%.1f".format(distance)}m outside the direct-route corridor",
+                "Position confidence envelope extends ${"%.1f".format(boundedDistance)}m " +
+                    "from the direct route and exceeds the configured corridor",
             )
         } else {
             null
@@ -1091,13 +1169,11 @@ internal class PointToPointAutopilot(
         return if (hypot(current.x, current.y) < 1e-6) null else atan2(-current.y, -current.x)
     }
 
-    private fun isAirborneMissionPhase(): Boolean = phase in setOf(
-        AutopilotPhase.TAKEOFF,
-        AutopilotPhase.CRUISE,
-        AutopilotPhase.LANDING,
-        AutopilotPhase.RETURN_CLIMB,
-        AutopilotPhase.RETURNING,
-    )
+    private fun isAirborneMissionPhase(): Boolean = when (phase) {
+        AutopilotPhase.TAKEOFF, AutopilotPhase.CRUISE, AutopilotPhase.LANDING,
+        AutopilotPhase.RETURN_CLIMB, AutopilotPhase.RETURNING -> true
+        else -> false
+    }
 
     private fun fail(now: Long, problem: AutopilotIssue) {
         if (phase == AutopilotPhase.EMERGENCY_STOPPED) return
@@ -1113,8 +1189,8 @@ internal class PointToPointAutopilot(
     private fun transition(next: AutopilotPhase, now: Long) {
         phase = next
         phaseStartedAtNanos = now
-        reachedSinceNanos = null
-        touchdownSinceNanos = null
+        targetDwell.reset()
+        touchdownDwell.reset()
         activeTarget = null
         phaseMotion = null
         landingProfile = null
@@ -1188,8 +1264,17 @@ private fun normalizeLongitudeDeltaDegrees(deltaDegrees: Double): Double =
 
 private fun issue(code: AutopilotIssueCode, message: String) = AutopilotIssue(code, message)
 
-private fun isFresh(observedAtNanos: Long, nowNanos: Long, maximumAgeMillis: Long): Boolean =
-    nowNanos >= observedAtNanos && nowNanos - observedAtNanos <= millisToNanos(maximumAgeMillis)
+private fun isFresh(
+    observedAtNanos: Long,
+    nowNanos: Long,
+    maximumAgeMillis: Long,
+    timestampUncertaintyNanos: Long = 0L,
+): Boolean {
+    if (nowNanos < observedAtNanos) return false
+    val age = nowNanos - observedAtNanos
+    val maximumAge = millisToNanos(maximumAgeMillis)
+    return age <= maximumAge && timestampUncertaintyNanos <= maximumAge - age
+}
 
 private fun elapsedNanos(now: Long, earlier: Long): Long = if (now >= earlier) now - earlier else Long.MAX_VALUE
 

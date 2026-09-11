@@ -45,10 +45,13 @@ data class AutopilotNavigationFix(
     val coordinate: GeoCoordinate,
     val horizontalAccuracyMeters: Double,
     val observedAtNanos: Long,
+    /** Uncertainty of the provider timestamp in the host monotonic clock domain. */
+    val timestampUncertaintyNanos: Long = 0L,
 ) {
     init {
         require(horizontalAccuracyMeters.isFinite() && horizontalAccuracyMeters >= 0.0)
         require(observedAtNanos >= 0L)
+        require(timestampUncertaintyNanos >= 0L)
     }
 }
 
@@ -76,11 +79,14 @@ data class AutopilotGroundRangeObservation(
     val distanceMeters: Double,
     val signalQualityPercent: Int,
     val observedAtNanos: Long,
+    /** Clock-mapping bound carried unchanged from the board observation. */
+    val timestampUncertaintyNanos: Long = 0L,
 ) {
     init {
         require(distanceMeters.isFinite() && distanceMeters > 0.0)
         require(signalQualityPercent in 0..100)
         require(observedAtNanos >= 0L)
+        require(timestampUncertaintyNanos >= 0L)
     }
 }
 
@@ -152,6 +158,7 @@ enum class AutopilotIssueCode {
     FLIGHT_CONTROLLER_EMERGENCY_STOPPED,
     FLIGHT_CONTROLLER_DISARMED_IN_FLIGHT,
     LOCAL_POSITION_UNAVAILABLE,
+    STATE_ESTIMATE_UNRELIABLE,
     GROUND_RANGE_UNUSABLE,
     ROUTE_CORRIDOR_EXCEEDED,
     PHASE_TIMEOUT,
@@ -188,6 +195,10 @@ data class AutopilotConfig(
     val cruiseMaximumAccelerationMetersPerSecondSquared: Double = 1.0,
     val maximumTrajectoryLeadMeters: Double = 3.0,
     val targetSettleMillis: Long = 1_000L,
+    /** Vertical estimates must be newer than this even when GNSS updates more slowly. */
+    val maximumAltitudeEstimateAgeMillis: Long = 500L,
+    /** Confidence multiplier applied inside fixed mission envelopes, never to widen them. */
+    val estimateConfidenceMultiplier: Double = 2.0,
     val touchdownConfirmationMillis: Long = 1_000L,
     val touchdownHorizontalToleranceMeters: Double = 1.5,
     val maximumTouchdownHorizontalSpeedMetersPerSecond: Double = 0.75,
@@ -248,6 +259,8 @@ data class AutopilotConfig(
         )
         require(maximumTrajectoryLeadMeters.isFinite() && maximumTrajectoryLeadMeters > 0.0)
         require(targetSettleMillis >= 0L)
+        require(maximumAltitudeEstimateAgeMillis > 0L)
+        require(estimateConfidenceMultiplier.isFinite() && estimateConfidenceMultiplier >= 1.0)
         require(touchdownConfirmationMillis >= 0L)
         require(touchdownHorizontalToleranceMeters.isFinite() && touchdownHorizontalToleranceMeters > 0.0)
         require(

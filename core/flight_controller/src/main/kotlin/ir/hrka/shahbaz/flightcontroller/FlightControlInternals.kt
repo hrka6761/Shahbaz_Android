@@ -3,6 +3,7 @@ package ir.hrka.shahbaz.flightcontroller
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.pow
 import kotlin.math.sqrt
@@ -72,11 +73,11 @@ internal data class AttitudeThrottleSetpoint(
 )
 
 /**
- * Lightweight estimator for the sensors currently available to Shahbaz.
+ * Bounded measurement/state estimator for the sensors currently available to Shahbaz.
  *
  * It accepts only fresh independently timestamped samples, never integrates the same gyroscope
- * sample twice, and differentiates altitude/location using their acquisition timestamps rather
- * than the faster control-loop period. This is deliberately not an EKF.
+ * sample twice, and estimates translational position/velocity with sample-time covariance filters
+ * rather than raw finite differences. This is deliberately not a full inertial EKF.
  */
 internal class StateEstimator(
     /**
@@ -87,13 +88,35 @@ internal class StateEstimator(
     private var attitudeBodyToNed = Quaterniond.IDENTITY
     private var attitudeObservedAtNanos: Long? = null
     private var lastGyroscopeTimestampNanos: Long? = null
+    private var absoluteAttitudeObservedAtNanos: Long? = null
+    private var lastAbsoluteProcessedAtNanos: Long? = null
+    private var attitudePropagationValid = false
+    private var absoluteAttitudeTimeUncertaintyNanos = 0L
+    private var filteredGyroscope: Vector3d? = null
+    private var attitudeSigma = config.estimation.attitudeStandardDeviationRadians
+    private var gyroSigma = config.estimation.gyroStandardDeviationRadPerSecond
+    private var selectedAltitudeSource: AltitudeSource? = null
+    private var horizontalOriginSigma = 0.0
+    private var altitudeOriginSigma = 0.0
+    private val altitudeFilter = axisFilter(config.estimation.altitudeAccelerationSpectralDensity,
+        config.estimation.altitudeUncertaintyFloorMeters, config.altitudeSensorMaxAgeMillis)
+    private val northFilter = axisFilter(config.estimation.horizontalAccelerationSpectralDensity,
+        config.estimation.horizontalPositionUncertaintyFloorMeters, config.positionSensorMaxAgeMillis)
+    private val eastFilter = axisFilter(config.estimation.horizontalAccelerationSpectralDensity,
+        config.estimation.horizontalPositionUncertaintyFloorMeters, config.positionSensorMaxAgeMillis)
+    private val rangeFilter = axisFilter(config.estimation.groundAccelerationSpectralDensity,
+        config.estimation.groundRangeUncertaintyFloorMeters, config.groundRangeSensorMaxAgeMillis)
+
+    private fun axisFilter(noise: Double, floor: Double, ageMillis: Long) = KinematicAxisFilter(
+        noise, config.estimation.initialVelocityStandardDeviationMetersPerSecond,
+        floor, config.estimation.innovationGateStandardDeviations,
+        sensorMillisToNanos(ageMillis),
+    )
 
     private var originAltitudeMslMeters: Double? = null
     private var originAltitudeObservedAtNanos: Long? = null
     private var latestAltitudeAboveOriginMeters: Double? = null
     private var latestAltitudeTimestampNanos: Long? = null
-    private var previousAltitudeMslMeters: Double? = null
-    private var previousAltitudeTimestampNanos: Long? = null
     private var verticalVelocityMetersPerSecond: Double? = null
     private var verticalVelocityTimestampNanos: Long? = null
 
@@ -101,20 +124,30 @@ internal class StateEstimator(
     private var originLocationObservedAtNanos: Long? = null
     private var latestHorizontalPositionNedMeters: Vector3d? = null
     private var latestLocationTimestampNanos: Long? = null
-    private var previousHorizontalPositionNedMeters: Vector3d? = null
-    private var previousLocationTimestampNanos: Long? = null
     private var horizontalVelocityNedMetersPerSecond: Vector3d? = null
     private var horizontalVelocityTimestampNanos: Long? = null
 
     private var latestHeightAboveGroundMeters: Double? = null
     private var latestGroundRangeTimestampNanos: Long? = null
-    private var previousHeightAboveGroundMeters: Double? = null
-    private var previousGroundRangeTimestampNanos: Long? = null
     private var groundRelativeVerticalVelocityMetersPerSecond: Double? = null
     private var groundRelativeVerticalVelocityTimestampNanos: Long? = null
 
     /** Clears attitude, local origin, and differentiated velocity state. */
     fun reset() {
+        altitudeFilter.reset()
+        northFilter.reset()
+        eastFilter.reset()
+        rangeFilter.reset()
+        selectedAltitudeSource = null
+        horizontalOriginSigma = 0.0
+        altitudeOriginSigma = 0.0
+        filteredGyroscope = null
+        absoluteAttitudeObservedAtNanos = null
+        lastAbsoluteProcessedAtNanos = null
+        attitudePropagationValid = false
+        absoluteAttitudeTimeUncertaintyNanos = 0L
+        attitudeSigma = config.estimation.attitudeStandardDeviationRadians
+        gyroSigma = config.estimation.gyroStandardDeviationRadPerSecond
         attitudeBodyToNed = Quaterniond.IDENTITY
         attitudeObservedAtNanos = null
         lastGyroscopeTimestampNanos = null
@@ -122,22 +155,16 @@ internal class StateEstimator(
         originAltitudeObservedAtNanos = null
         latestAltitudeAboveOriginMeters = null
         latestAltitudeTimestampNanos = null
-        previousAltitudeMslMeters = null
-        previousAltitudeTimestampNanos = null
         verticalVelocityMetersPerSecond = null
         verticalVelocityTimestampNanos = null
         originLocation = null
         originLocationObservedAtNanos = null
         latestHorizontalPositionNedMeters = null
         latestLocationTimestampNanos = null
-        previousHorizontalPositionNedMeters = null
-        previousLocationTimestampNanos = null
         horizontalVelocityNedMetersPerSecond = null
         horizontalVelocityTimestampNanos = null
         latestHeightAboveGroundMeters = null
         latestGroundRangeTimestampNanos = null
-        previousHeightAboveGroundMeters = null
-        previousGroundRangeTimestampNanos = null
         groundRelativeVerticalVelocityMetersPerSecond = null
         groundRelativeVerticalVelocityTimestampNanos = null
     }
@@ -148,6 +175,7 @@ internal class StateEstimator(
         updateAltitude(input)
         updateHorizontalPosition(input)
         updateGroundRange(input)
+        publishKinematicState(input.timestampNanos)
 
         val fullPosition = if (
             latestHorizontalPositionNedMeters != null && latestAltitudeAboveOriginMeters != null
@@ -188,6 +216,18 @@ internal class StateEstimator(
             input.timestampNanos,
             config.criticalSensorMaxAgeMillis,
         )
+        val altitudeUncertainty = altitudeFilter.estimate(input.timestampNanos)
+        val northUncertainty = northFilter.estimate(input.timestampNanos)
+        val eastUncertainty = eastFilter.estimate(input.timestampNanos)
+        val rangeUncertainty = rangeFilter.estimate(input.timestampNanos)
+        val absoluteAttitudeFresh = absoluteAttitudeObservedAtNanos?.let {
+            val age = input.timestampNanos - it
+            val budget = sensorMillisToNanos(config.estimation.absoluteAttitudeMaxAgeMillis)
+            age >= 0 && age <= budget && absoluteAttitudeTimeUncertaintyNanos <= budget - age
+        } == true
+        val altitudeFresh = altitudeUncertainty?.evidenceFresh == true
+        val horizontalFresh = northUncertainty?.evidenceFresh == true && eastUncertainty?.evidenceFresh == true
+        val rangeFresh = rangeUncertainty?.evidenceFresh == true
         return VehicleStateEstimate(
             localReference = LocalNavigationReference(
                 horizontalOrigin = originLocation,
@@ -196,7 +236,7 @@ internal class StateEstimator(
                 altitudeOriginObservedAtNanos = originAltitudeObservedAtNanos,
             ),
             attitudeBodyToNed = attitudeBodyToNed,
-            angularVelocityBodyRadPerSecond = gyro?.value,
+            angularVelocityBodyRadPerSecond = filteredGyroscope.takeIf { gyro != null },
             localPositionNedMeters = fullPosition,
             localVelocityNedMetersPerSecond = fullVelocity,
             horizontalPositionNedMeters = latestHorizontalPositionNedMeters,
@@ -206,18 +246,52 @@ internal class StateEstimator(
             heightAboveGroundMeters = latestHeightAboveGroundMeters,
             groundRelativeVerticalVelocityMetersPerSecond =
                 groundRelativeVerticalVelocityMetersPerSecond,
-            attitudeObservedAtNanos = attitudeObservedAtNanos,
-            angularVelocityObservedAtNanos = gyro?.timestampNanos,
-            altitudeObservedAtNanos = latestAltitudeTimestampNanos,
-            verticalVelocityObservedAtNanos = verticalVelocityTimestampNanos,
-            positionObservedAtNanos = positionTimestamp,
-            velocityObservedAtNanos = velocityTimestamp,
-            horizontalPositionObservedAtNanos = latestLocationTimestampNanos,
-            horizontalVelocityObservedAtNanos = horizontalVelocityTimestampNanos,
-            groundRangeObservedAtNanos = latestGroundRangeTimestampNanos,
+            attitudeObservedAtNanos = attitudeObservedAtNanos.takeIf { absoluteAttitudeFresh && attitudePropagationValid },
+            angularVelocityObservedAtNanos = lastGyroscopeTimestampNanos.takeIf { gyro != null },
+            altitudeObservedAtNanos = latestAltitudeTimestampNanos.takeIf { altitudeFresh },
+            verticalVelocityObservedAtNanos = verticalVelocityTimestampNanos.takeIf { altitudeFresh },
+            positionObservedAtNanos = positionTimestamp.takeIf { altitudeFresh && horizontalFresh },
+            velocityObservedAtNanos = velocityTimestamp.takeIf { altitudeFresh && horizontalFresh },
+            horizontalPositionObservedAtNanos = latestLocationTimestampNanos.takeIf { horizontalFresh },
+            horizontalVelocityObservedAtNanos = horizontalVelocityTimestampNanos.takeIf { horizontalFresh },
+            groundRangeObservedAtNanos = latestGroundRangeTimestampNanos.takeIf { rangeFresh },
             groundRelativeVerticalVelocityObservedAtNanos =
-                groundRelativeVerticalVelocityTimestampNanos,
+                groundRelativeVerticalVelocityTimestampNanos.takeIf { rangeFresh },
+            altitudeStandardDeviationMeters = altitudeUncertainty?.positionStandardDeviation?.let {
+                sqrt(it * it + altitudeOriginSigma * altitudeOriginSigma)
+            },
+            verticalVelocityStandardDeviationMetersPerSecond = altitudeUncertainty?.velocityStandardDeviation,
+            horizontalPositionStandardDeviationMeters = if (northUncertainty != null && eastUncertainty != null) {
+                sqrt(northUncertainty.positionStandardDeviation.pow(2) +
+                    eastUncertainty.positionStandardDeviation.pow(2) + 2.0 * horizontalOriginSigma.pow(2))
+            } else null,
+            horizontalVelocityStandardDeviationMetersPerSecond = if (
+                northUncertainty?.velocityStandardDeviation != null && eastUncertainty?.velocityStandardDeviation != null
+            ) sqrt(northUncertainty.velocityStandardDeviation.pow(2) + eastUncertainty.velocityStandardDeviation.pow(2)) else null,
+            groundRangeStandardDeviationMeters = rangeUncertainty?.positionStandardDeviation,
+            groundRelativeVerticalVelocityStandardDeviationMetersPerSecond = rangeUncertainty?.velocityStandardDeviation,
+            attitudeStandardDeviationRadians = attitudeSigma.takeIf { absoluteAttitudeFresh },
+            angularVelocityStandardDeviationRadPerSecond = gyroSigma.takeIf { gyro != null },
         )
+    }
+
+    /** Predict slow measurements to the loop epoch without creating new sensor evidence. */
+    private fun publishKinematicState(now: Long) {
+        altitudeFilter.estimate(now)?.let {
+            latestAltitudeAboveOriginMeters = it.position - requireNotNull(originAltitudeMslMeters)
+            verticalVelocityMetersPerSecond = it.velocity
+        }
+        val north = northFilter.estimate(now)
+        val east = eastFilter.estimate(now)
+        if (north != null && east != null) {
+            latestHorizontalPositionNedMeters = Vector3d(north.position, east.position, 0.0)
+            horizontalVelocityNedMetersPerSecond = if (north.velocity != null && east.velocity != null)
+                Vector3d(north.velocity, east.velocity, 0.0) else null
+        }
+        rangeFilter.estimate(now)?.let {
+            latestHeightAboveGroundMeters = it.position.takeIf { height -> height > 0.0 }
+            groundRelativeVerticalVelocityMetersPerSecond = it.velocity
+        }
     }
 
     /** Updates fused/fallback attitude and integrates each new gyroscope sample at most once. */
@@ -225,41 +299,78 @@ internal class StateEstimator(
         val now = input.timestampNanos
         val absolute = input.phone.attitudeBodyToNed.freshAt(now, config.criticalSensorMaxAgeMillis)
             ?: fallbackAttitude(input)
-        if (
-            absolute != null &&
-            (attitudeObservedAtNanos == null || absolute.timestampNanos >= attitudeObservedAtNanos!!)
-        ) {
-            attitudeBodyToNed = absolute.value.normalized()
-            attitudeObservedAtNanos = absolute.timestampNanos
-        }
-
         val gyro = input.phone.angularVelocityBodyRadPerSecond.freshAt(
             now,
             config.criticalSensorMaxAgeMillis,
         )
-        if (gyro != null) {
-            val priorTimestamp = lastGyroscopeTimestampNanos
-            if (
-                attitudeObservedAtNanos != null &&
-                priorTimestamp != null &&
-                gyro.timestampNanos > priorTimestamp &&
-                (absolute == null || absolute.timestampNanos < gyro.timestampNanos)
-            ) {
-                val dt = ((gyro.timestampNanos - priorTimestamp) / 1_000_000_000.0)
-                    .coerceIn(config.minimumDtSeconds, config.maximumDtSeconds)
+        val priorGyro = lastGyroscopeTimestampNanos
+        if (gyro != null && (priorGyro == null || gyro.timestampNanos > priorGyro)) {
+            gyroSigma = gyro.standardDeviation ?: config.estimation.gyroStandardDeviationRadPerSecond
+            val dt = priorGyro?.let { (gyro.timestampNanos - it) / 1_000_000_000.0 }
+            val contiguous = dt != null && gyro.timestampNanos - priorGyro!! <=
+                sensorMillisToNanos(config.criticalSensorMaxAgeMillis)
+            if (priorGyro != null && !contiguous) attitudePropagationValid = false
+            filteredGyroscope = if (contiguous && filteredGyroscope != null) {
+                filteredGyroscope!! + (gyro.value - filteredGyroscope!!) *
+                    (1.0 - exp(-2.0 * PI * config.estimation.gyroLowPassCutoffHertz * dt!!))
+            } else gyro.value
+            if (contiguous && attitudeObservedAtNanos != null && attitudePropagationValid) {
+                // Integrate only uncovered time. Never shrink a missing-data interval into 20 ms.
+                val integrationStart = maxOf(priorGyro!!, attitudeObservedAtNanos!!)
+                val integrationDt = max(0.0, (gyro.timestampNanos - integrationStart) / 1_000_000_000.0)
                 attitudeBodyToNed = (
-                    attitudeBodyToNed * Quaterniond.fromAngularVelocity(gyro.value, dt)
+                    attitudeBodyToNed * Quaterniond.fromAngularVelocity(gyro.value, integrationDt)
                     ).normalized()
-                attitudeObservedAtNanos = gyro.timestampNanos
+                attitudeObservedAtNanos = maxOf(attitudeObservedAtNanos!!, gyro.timestampNanos)
+                attitudeSigma = sqrt(attitudeSigma * attitudeSigma + gyroSigma * gyroSigma * integrationDt * integrationDt)
             }
-            if (priorTimestamp == null || gyro.timestampNanos > priorTimestamp) {
-                lastGyroscopeTimestampNanos = gyro.timestampNanos
+            lastGyroscopeTimestampNanos = gyro.timestampNanos
+        }
+        if (absolute != null && lastAbsoluteProcessedAtNanos?.let { absolute.timestampNanos <= it } != true) {
+            lastAbsoluteProcessedAtNanos = absolute.timestampNanos
+            val sigma = max(config.estimation.attitudeStandardDeviationRadians,
+                absolute.standardDeviation ?: config.estimation.attitudeStandardDeviationRadians)
+            if (absoluteAttitudeObservedAtNanos == null) {
+                attitudeBodyToNed = absolute.value.normalized()
+                attitudeObservedAtNanos = absolute.timestampNanos
+                absoluteAttitudeObservedAtNanos = absolute.timestampNanos
+                attitudeSigma = sigma
+                attitudePropagationValid = true
+                absoluteAttitudeTimeUncertaintyNanos = absolute.timestampUncertaintyNanos
+                return
+            }
+            // Bring the delayed absolute observation forward to the propagated attitude time with
+            // the available current rate. A bounded skew and enlarged uncertainty limit this
+            // approximation; this is not an out-of-sequence inertial measurement smoother.
+            val priorEpoch = attitudeObservedAtNanos ?: absolute.timestampNanos
+            val comparisonEpoch = maxOf(priorEpoch, absolute.timestampNanos)
+            val skew = (comparisonEpoch - absolute.timestampNanos) / 1e9
+            val forwardDt = (comparisonEpoch - priorEpoch) / 1e9
+            if (maxOf(skew, forwardDt) > config.criticalSensorMaxAgeMillis / 1_000.0) return
+            val alignedAbsolute = absolute.value * Quaterniond.fromAngularVelocity(gyro?.value ?: Vector3d.ZERO, skew)
+            val alignedPrior = attitudeBodyToNed * Quaterniond.fromAngularVelocity(gyro?.value ?: Vector3d.ZERO, forwardDt)
+            var error = (alignedPrior.inverse() * alignedAbsolute).normalized()
+            if (error.w < 0.0) error = Quaterniond(-error.w, -error.x, -error.y, -error.z)
+            val rotationError = Vector3d(error.x, error.y, error.z) * 2.0
+            val innovationSigma = sqrt(attitudeSigma * attitudeSigma + sigma * sigma +
+                gyroSigma * gyroSigma * (skew + forwardDt + absolute.timestampUncertaintyNanos / 1e9).pow(2))
+            if (rotationError.norm() <= config.estimation.innovationGateStandardDeviations * innovationSigma) {
+                val correctionDt = (absolute.timestampNanos - absoluteAttitudeObservedAtNanos!!) / 1e9
+                val alpha = 1.0 - exp(-correctionDt / config.estimation.attitudeCorrectionTimeConstantSeconds)
+                attitudeBodyToNed = (alignedPrior * Quaterniond.fromAxisAngle(
+                    rotationError, rotationError.norm() * alpha)).normalized()
+                attitudeObservedAtNanos = comparisonEpoch
+                absoluteAttitudeObservedAtNanos = absolute.timestampNanos
+                attitudeSigma = max(sigma, attitudeSigma * (1.0 - alpha))
+                attitudePropagationValid = true
+                absoluteAttitudeTimeUncertaintyNanos = absolute.timestampUncertaintyNanos
             }
         }
     }
 
     /** Builds tilt-compensated magnetic-NED attitude when no fused attitude sample exists. */
     private fun fallbackAttitude(input: FlightControllerInput): TimedSensorValue<Quaterniond>? {
+        if (!config.estimation.allowAccelerationMagneticFallback) return null
         val acceleration = input.phone.accelerationBodyMps2.freshAt(
             input.timestampNanos,
             config.criticalSensorMaxAgeMillis,
@@ -287,72 +398,80 @@ internal class StateEstimator(
         return TimedSensorValue(
             value = attitude,
             timestampNanos = minOf(acceleration.timestampNanos, magnetic.timestampNanos),
+            // Acceleration/magnetic fallback is less observable than Android's fused attitude.
+            standardDeviation = config.estimation.attitudeStandardDeviationRadians * 3.0,
+            timestampUncertaintyNanos = saturatingSensorTimeAdd(maxOf(acceleration.timestampUncertaintyNanos,
+                magnetic.timestampUncertaintyNanos), abs(acceleration.timestampNanos - magnetic.timestampNanos)),
         )
     }
 
     /** Updates altitude and vertical velocity from the preferred fresh absolute-altitude source. */
     private fun updateAltitude(input: FlightControllerInput) {
         val observation = altitudeObservation(input) ?: return
-        val latestTimestamp = latestAltitudeTimestampNanos
-        if (latestTimestamp != null && observation.timestampNanos <= latestTimestamp) return
-
+        if (!altitudeFilter.update(observation.value, observation.timestampNanos,
+                observation.standardDeviation ?: config.estimation.barometerStandardDeviationMeters,
+                observation.timestampUncertaintyNanos)) return
+        val filtered = altitudeFilter.estimate(input.timestampNanos) ?: return
         if (originAltitudeMslMeters == null) {
-            originAltitudeMslMeters = observation.value
-            originAltitudeObservedAtNanos = observation.timestampNanos
+            originAltitudeMslMeters = filtered.position
+            originAltitudeObservedAtNanos = filtered.observedAtNanos
+            altitudeOriginSigma = filtered.positionStandardDeviation
         }
-        val priorAltitude = previousAltitudeMslMeters
-        val priorTimestamp = previousAltitudeTimestampNanos
-        if (priorAltitude != null && priorTimestamp != null && observation.timestampNanos > priorTimestamp) {
-            val dt = (observation.timestampNanos - priorTimestamp) / 1_000_000_000.0
-            if (dt > 0.0) {
-                val measured = (observation.value - priorAltitude) / dt
-                verticalVelocityMetersPerSecond = verticalVelocityMetersPerSecond
-                    ?.let { it * 0.70 + measured * 0.30 }
-                    ?: measured
-                verticalVelocityTimestampNanos = observation.timestampNanos
-            }
-        }
-        previousAltitudeMslMeters = observation.value
-        previousAltitudeTimestampNanos = observation.timestampNanos
-        latestAltitudeAboveOriginMeters = observation.value - requireNotNull(originAltitudeMslMeters)
-        latestAltitudeTimestampNanos = observation.timestampNanos
+        latestAltitudeAboveOriginMeters = filtered.position - requireNotNull(originAltitudeMslMeters)
+        latestAltitudeTimestampNanos = filtered.observedAtNanos
+        verticalVelocityMetersPerSecond = filtered.velocity
+        verticalVelocityTimestampNanos = filtered.observedAtNanos.takeIf { filtered.velocity != null }
     }
 
     /** Selects one fresh MSL-altitude observation in deterministic priority order. */
     private fun altitudeObservation(input: FlightControllerInput): TimedSensorValue<Double>? {
         val now = input.timestampNanos
-        input.external.altitudeAboveMeanSeaLevelMeters
-            .freshAt(now, config.altitudeSensorMaxAgeMillis)
-            ?.let { return it }
-        input.external.pressurePascal
-            .freshAt(now, config.altitudeSensorMaxAgeMillis)
-            ?.let {
-                return TimedSensorValue(
-                    pressureAltitudeMeters(it.value.toDouble(), config.qnhHectopascal),
-                    it.timestampNanos,
-                )
+        fun observation(source: AltitudeSource): TimedSensorValue<Double>? = when (source) {
+            AltitudeSource.BOARD_PRESSURE -> input.external.pressurePascal
+                .freshAt(now, config.altitudeSensorMaxAgeMillis)?.let {
+                    pressureObservation(it.value.toDouble(), it.timestampNanos, it.standardDeviation,
+                        it.timestampUncertaintyNanos)
+                }
+            AltitudeSource.BOARD_ALTITUDE -> input.external.altitudeAboveMeanSeaLevelMeters
+                .freshAt(now, config.altitudeSensorMaxAgeMillis)
+            AltitudeSource.PHONE_PRESSURE -> input.phone.pressureHectopascal
+                .freshAt(now, config.altitudeSensorMaxAgeMillis)?.let {
+                    pressureObservation(it.value * 100.0, it.timestampNanos,
+                        it.standardDeviation?.times(100.0), it.timestampUncertaintyNanos)
+                }
+            AltitudeSource.LOCATION -> input.phone.location
+                .freshAt(now, config.positionSensorMaxAgeMillis)?.let { location ->
+                    location.value.altitudeAboveMeanSeaLevelMeters?.let {
+                        TimedSensorValue(it, location.timestampNanos,
+                            location.value.verticalAccuracyMeters ?: config.estimation.locationVerticalStandardDeviationMeters,
+                            location.timestampUncertaintyNanos)
+                    }
+                }
+        }
+        // A reset defines the altitude datum. A source outage must become stale, not silently
+        // substitute GNSS/phone pressure with an unrelated datum or QNH offset during flight.
+        selectedAltitudeSource?.let { return observation(it) }
+        for (source in AltitudeSource.entries) {
+            observation(source)?.let {
+                selectedAltitudeSource = source
+                return it
             }
-        input.phone.pressureHectopascal
-            .freshAt(now, config.altitudeSensorMaxAgeMillis)
-            ?.let {
-                return TimedSensorValue(
-                    pressureAltitudeMeters(it.value * 100.0, config.qnhHectopascal),
-                    it.timestampNanos,
-                )
-            }
-        return input.phone.location
-            .freshAt(now, config.positionSensorMaxAgeMillis)
-            ?.value
-            ?.altitudeAboveMeanSeaLevelMeters
-            ?.let { altitude ->
-                val location = requireNotNull(
-                    input.phone.location.freshAt(now, config.positionSensorMaxAgeMillis),
-                )
-                TimedSensorValue(altitude, location.timestampNanos)
-            }
+        }
+        return null
     }
 
-    /** Updates local horizontal position and finite-difference horizontal velocity. */
+    private fun pressureObservation(pressurePa: Double, stamp: Long, sigmaPa: Double?, timeUncertainty: Long): TimedSensorValue<Double>? {
+        if (!pressurePa.isFinite() || pressurePa <= 0.0) return null
+        val ratio = pressurePa / (config.qnhHectopascal * 100.0)
+        val sensitivity = 44_330.0 * 0.19029495718363465 / (config.qnhHectopascal * 100.0) *
+            ratio.pow(0.19029495718363465 - 1.0)
+        val altitude = pressureAltitudeMeters(pressurePa, config.qnhHectopascal)
+        val sigma = sigmaPa?.let { it * sensitivity } ?: config.estimation.barometerStandardDeviationMeters
+        if (!altitude.isFinite() || !sigma.isFinite() || sigma <= 0.0) return null
+        return TimedSensorValue(altitude, stamp, sigma, timeUncertainty)
+    }
+
+    /** Updates independent local horizontal position/velocity covariance filters. */
     private fun updateHorizontalPosition(input: FlightControllerInput) {
         val location = input.phone.location.freshAt(
             input.timestampNanos,
@@ -360,31 +479,29 @@ internal class StateEstimator(
         ) ?: return
         val latestTimestamp = latestLocationTimestampNanos
         if (latestTimestamp != null && location.timestampNanos <= latestTimestamp) return
+        val sigma = location.standardDeviation ?: config.estimation.locationStandardDeviationMeters
+        if (!(sigma * sigma).isFinite() || sigma * sigma <= 0.0) return
+        val current = localHorizontalNedFromOrigin(originLocation ?: location.value, location.value)
+        val timeSigma = location.timestampUncertaintyNanos
+        northFilter.update(current.x, location.timestampNanos, sigma, timeSigma)
+        eastFilter.update(current.y, location.timestampNanos, sigma, timeSigma)
+        val north = northFilter.estimate(input.timestampNanos) ?: return
+        val east = eastFilter.estimate(input.timestampNanos) ?: return
         if (originLocation == null) {
             originLocation = location.value
             originLocationObservedAtNanos = location.timestampNanos
+            horizontalOriginSigma = maxOf(north.positionStandardDeviation, east.positionStandardDeviation)
         }
-        val current = localHorizontalNedFromOrigin(requireNotNull(originLocation), location.value)
-        val priorPosition = previousHorizontalPositionNedMeters
-        val priorTimestamp = previousLocationTimestampNanos
-        if (priorPosition != null && priorTimestamp != null && location.timestampNanos > priorTimestamp) {
-            val dt = (location.timestampNanos - priorTimestamp) / 1_000_000_000.0
-            if (dt > 0.0) {
-                val measured = (current - priorPosition) / dt
-                horizontalVelocityNedMetersPerSecond = horizontalVelocityNedMetersPerSecond
-                    ?.let { it * 0.70 + measured * 0.30 }
-                    ?: measured
-                horizontalVelocityTimestampNanos = location.timestampNanos
-            }
-        }
-        previousHorizontalPositionNedMeters = current
-        previousLocationTimestampNanos = location.timestampNanos
-        latestHorizontalPositionNedMeters = current
-        latestLocationTimestampNanos = location.timestampNanos
+        latestHorizontalPositionNedMeters = Vector3d(north.position, east.position, 0.0)
+        latestLocationTimestampNanos = minOf(north.observedAtNanos, east.observedAtNanos)
+        horizontalVelocityNedMetersPerSecond = if (north.velocity != null && east.velocity != null) {
+            Vector3d(north.velocity, east.velocity, 0.0)
+        } else null
+        horizontalVelocityTimestampNanos = latestLocationTimestampNanos.takeIf { horizontalVelocityNedMetersPerSecond != null }
     }
 
     /**
-     * Projects each new downward slant range onto NED-down and differentiates only range samples.
+     * Projects each new downward slant range onto NED-down and filters only range samples.
      * Pressure altitude is deliberately absent from this path.
      */
     private fun updateGroundRange(input: FlightControllerInput) {
@@ -395,45 +512,30 @@ internal class StateEstimator(
         val latestTimestamp = latestGroundRangeTimestampNanos
         if (latestTimestamp != null && observation.timestampNanos <= latestTimestamp) return
 
+        val attitudeTime = attitudeObservedAtNanos ?: return
+        val skew = abs(attitudeTime - observation.timestampNanos)
+        if (skew > sensorMillisToNanos(config.estimation.rangeAttitudeMaximumSkewMillis)) return
+        if (absoluteAttitudeObservedAtNanos?.let {
+                input.timestampNanos - it > sensorMillisToNanos(config.estimation.absoluteAttitudeMaxAgeMillis)
+            } != false) return
+
         val bodyDownInNed = attitudeBodyToNed.rotate(Vector3d(0.0, 0.0, 1.0))
         val verticalProjection = bodyDownInNed.z
         if (verticalProjection < cos(config.groundRangeMaximumTiltRadians)) return
         val height = observation.value * verticalProjection
         if (!height.isFinite() || height <= 0.0) return
 
-        val priorHeight = previousHeightAboveGroundMeters
-        val priorTimestamp = previousGroundRangeTimestampNanos
-        val maximumGapNanos = if (
-            config.groundRangeSensorMaxAgeMillis > Long.MAX_VALUE / 1_000_000L
-        ) {
-            Long.MAX_VALUE
-        } else {
-            config.groundRangeSensorMaxAgeMillis * 1_000_000L
-        }
-        val continuous = priorTimestamp != null &&
-            observation.timestampNanos - priorTimestamp <= maximumGapNanos
-        if (!continuous) {
-            groundRelativeVerticalVelocityMetersPerSecond = null
-            groundRelativeVerticalVelocityTimestampNanos = null
-        }
-        if (
-            continuous && priorHeight != null && priorTimestamp != null &&
-            observation.timestampNanos > priorTimestamp
-        ) {
-            val dt = (observation.timestampNanos - priorTimestamp) / 1_000_000_000.0
-            if (dt > 0.0) {
-                val measured = (height - priorHeight) / dt
-                groundRelativeVerticalVelocityMetersPerSecond =
-                    groundRelativeVerticalVelocityMetersPerSecond
-                        ?.let { it * 0.70 + measured * 0.30 }
-                        ?: measured
-                groundRelativeVerticalVelocityTimestampNanos = observation.timestampNanos
-            }
-        }
-        previousHeightAboveGroundMeters = height
-        previousGroundRangeTimestampNanos = observation.timestampNanos
-        latestHeightAboveGroundMeters = height
-        latestGroundRangeTimestampNanos = observation.timestampNanos
+        val rangeSigma = observation.standardDeviation ?: config.estimation.rangeStandardDeviationMeters
+        val projectionSigma = observation.value * sqrt(max(0.0, 1.0 - verticalProjection * verticalProjection)) *
+            (attitudeSigma + (filteredGyroscope?.norm() ?: 0.0) * skew / 1e9)
+        val sigma = sqrt((rangeSigma * verticalProjection).pow(2) + projectionSigma.pow(2))
+        if (!rangeFilter.update(height, observation.timestampNanos, sigma,
+                observation.timestampUncertaintyNanos)) return
+        val filtered = rangeFilter.estimate(input.timestampNanos) ?: return
+        latestHeightAboveGroundMeters = filtered.position.takeIf { it > 0.0 } ?: return
+        latestGroundRangeTimestampNanos = filtered.observedAtNanos
+        groundRelativeVerticalVelocityMetersPerSecond = filtered.velocity
+        groundRelativeVerticalVelocityTimestampNanos = filtered.observedAtNanos.takeIf { filtered.velocity != null }
     }
 
     /** Converts WGS-84 fixes to local horizontal NED meters for short distances. */
@@ -465,12 +567,12 @@ internal class PositionController(
     private val config: FlightControllerConfig,
 ) {
     private var velocityIntegral = Vector3d.ZERO
-    private var lastMeasuredVelocity: Vector3d? = null
+    private val velocityDerivatives = List(3) { SampleDerivative(config.estimation.derivativeLowPassCutoffHertz) }
 
     /** Clears velocity-integral and derivative history. */
     fun reset() {
         velocityIntegral = Vector3d.ZERO
-        lastMeasuredVelocity = null
+        velocityDerivatives.forEach { it.reset() }
     }
 
     /** Converts local position error into a bounded velocity target, attitude, and throttle. */
@@ -485,7 +587,8 @@ internal class PositionController(
         val positionError = setpoint.localPositionNedMeters - position
         val velocitySetpoint = constrainVelocitySetpoint(
             setpoint.localVelocityFeedForwardNedMetersPerSecond +
-                componentMultiply(positionError, config.positionGains),
+                componentMultiply(positionFeedback(positionError, estimate.horizontalPositionStandardDeviationMeters,
+                    estimate.altitudeStandardDeviationMeters), config.positionGains),
         )
         return velocityToAttitudeTarget(
             velocitySetpoint = velocitySetpoint,
@@ -522,12 +625,14 @@ internal class PositionController(
             -heightError,
         )
         val velocitySetpoint = constrainVelocitySetpoint(
+            positionFeedback(positionError, estimate.horizontalPositionStandardDeviationMeters,
+                estimate.groundRangeStandardDeviationMeters).let { feedback ->
             Vector3d(
-                positionError.x * config.positionGains.x,
-                positionError.y * config.positionGains.y,
+                feedback.x * config.positionGains.x,
+                feedback.y * config.positionGains.y,
                 setpoint.descentRateFeedForwardMetersPerSecond +
-                    positionError.z * config.positionGains.z,
-            ),
+                    feedback.z * config.positionGains.z,
+            ) },
         )
         return velocityToAttitudeTarget(
             velocitySetpoint = velocitySetpoint,
@@ -542,6 +647,7 @@ internal class PositionController(
             dtSeconds = dtSeconds,
             positionError = positionError,
             allowIntegral = allowIntegral,
+            groundRelative = true,
         )
     }
 
@@ -578,7 +684,8 @@ internal class PositionController(
                 0.0,
                 0.0,
                 -setpoint.verticalVelocityFeedForwardMetersPerSecond +
-                    positionErrorNed.z * config.positionGains.z,
+                    noiseAwareError(positionErrorNed.z, estimate.altitudeStandardDeviationMeters,
+                        config.estimation.feedbackNoiseBandStandardDeviations) * config.positionGains.z,
             ),
         )
         val result = velocityToAttitudeTarget(
@@ -609,12 +716,22 @@ internal class PositionController(
         dtSeconds: Double,
         positionError: Vector3d?,
         allowIntegral: Boolean,
+        groundRelative: Boolean = false,
     ): PositionControllerResult {
-        val velocityError = velocitySetpoint - measuredVelocity
-        val measuredAcceleration = lastMeasuredVelocity
-            ?.let { (measuredVelocity - it) / dtSeconds }
-            ?: Vector3d.ZERO
-        lastMeasuredVelocity = measuredVelocity
+        val rawVelocityError = velocitySetpoint - measuredVelocity
+        val verticalSigma = if (groundRelative) estimate.groundRelativeVerticalVelocityStandardDeviationMetersPerSecond
+            else estimate.verticalVelocityStandardDeviationMetersPerSecond
+        val velocityError = positionFeedback(rawVelocityError,
+            estimate.horizontalVelocityStandardDeviationMetersPerSecond, verticalSigma)
+        val horizontalStamp = estimate.horizontalVelocityObservedAtNanos ?: estimate.velocityObservedAtNanos
+        val verticalStamp = if (groundRelative) estimate.groundRelativeVerticalVelocityObservedAtNanos
+            else estimate.verticalVelocityObservedAtNanos ?: estimate.velocityObservedAtNanos
+        val measuredAcceleration = Vector3d(
+            velocityDerivatives[0].update(measuredVelocity.x, horizontalStamp, sensorMillisToNanos(config.positionSensorMaxAgeMillis)),
+            velocityDerivatives[1].update(measuredVelocity.y, horizontalStamp, sensorMillisToNanos(config.positionSensorMaxAgeMillis)),
+            velocityDerivatives[2].update(measuredVelocity.z, verticalStamp, sensorMillisToNanos(
+                if (groundRelative) config.groundRangeSensorMaxAgeMillis else config.altitudeSensorMaxAgeMillis)),
+        )
         val accelerationDemand = componentMultiply(velocityError, config.velocityGains.proportional) +
             velocityIntegral -
             componentMultiply(measuredAcceleration, config.velocityGains.derivative)
@@ -652,10 +769,16 @@ internal class PositionController(
             ),
             tracking = ControlTracking(
                 positionErrorNedMeters = positionError,
-                velocityErrorNedMetersPerSecond = velocityError,
+                velocityErrorNedMetersPerSecond = rawVelocityError,
                 altitudeErrorMeters = positionError?.let { -it.z },
             ),
         )
+    }
+
+    private fun positionFeedback(error: Vector3d, horizontalSigma: Double?, verticalSigma: Double?): Vector3d {
+        val width = config.estimation.feedbackNoiseBandStandardDeviations
+        return Vector3d(noiseAwareError(error.x, horizontalSigma, width),
+            noiseAwareError(error.y, horizontalSigma, width), noiseAwareError(error.z, verticalSigma, width))
     }
 
     /** Constrains horizontal speed magnitude and asymmetric NED vertical rates. */
@@ -718,12 +841,14 @@ internal class RateController(
     private val config: FlightControllerConfig,
 ) {
     private var integral = Vector3d.ZERO
-    private var lastMeasuredRate: Vector3d? = null
+    private val rateDerivatives = List(3) { SampleDerivative(config.estimation.derivativeLowPassCutoffHertz) }
+    private var fallbackTimestampNanos = 0L
 
     /** Clears integral and measured-rate derivative history. */
     fun reset() {
         integral = Vector3d.ZERO
-        lastMeasuredRate = null
+        rateDerivatives.forEach { it.reset() }
+        fallbackTimestampNanos = 0L
     }
 
     /** Computes normalized body torque from desired and measured body rates. */
@@ -732,12 +857,14 @@ internal class RateController(
         measuredRates: Vector3d,
         dtSeconds: Double,
         allowIntegral: Boolean,
+        measurementTimestampNanos: Long? = null,
     ): Vector3d {
         val error = rateSetpoint - measuredRates
-        val angularAcceleration = lastMeasuredRate
-            ?.let { (measuredRates - it) / dtSeconds }
-            ?: Vector3d.ZERO
-        lastMeasuredRate = measuredRates
+        fallbackTimestampNanos += (dtSeconds * 1e9).toLong()
+        val stamp = measurementTimestampNanos ?: fallbackTimestampNanos
+        val gap = sensorMillisToNanos(config.criticalSensorMaxAgeMillis)
+        val angularAcceleration = Vector3d(rateDerivatives[0].update(measuredRates.x, stamp, gap),
+            rateDerivatives[1].update(measuredRates.y, stamp, gap), rateDerivatives[2].update(measuredRates.z, stamp, gap))
         val unconstrained = componentMultiply(error, config.rateGains.proportional) +
             integral -
             componentMultiply(angularAcceleration, config.rateGains.derivative) +
@@ -882,8 +1009,17 @@ private fun <T> TimedSensorValue<T>?.freshAt(
     } else {
         maximumAgeMillis * 1_000_000L
     }
-    return if (nowNanos - sample.timestampNanos <= maximumAgeNanos) sample else null
+    val age = nowNanos - sample.timestampNanos
+    return if (age <= maximumAgeNanos && sample.timestampUncertaintyNanos <= maximumAgeNanos - age) sample else null
 }
+
+private enum class AltitudeSource { BOARD_PRESSURE, BOARD_ALTITUDE, PHONE_PRESSURE, LOCATION }
+
+internal fun sensorMillisToNanos(millis: Long): Long =
+    if (millis > Long.MAX_VALUE / 1_000_000L) Long.MAX_VALUE else millis * 1_000_000L
+
+private fun saturatingSensorTimeAdd(first: Long, second: Long): Long =
+    if (first > Long.MAX_VALUE - second) Long.MAX_VALUE else first + second
 
 /** Multiplies vectors component by component. */
 private fun componentMultiply(a: Vector3d, b: Vector3d): Vector3d =

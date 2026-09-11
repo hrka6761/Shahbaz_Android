@@ -23,6 +23,87 @@ import org.junit.Test
  * Documents the TelemetryStoreTest type and the role it plays in this module.
  */
 class TelemetryStoreTest {
+    @Test
+    fun `acquisition interval uncertainty is added to clock uncertainty`() {
+        val store = TelemetryStore(1013.25)
+        val timed = msSample(1u).copy(fields = msSample(1u).fields.map {
+            if (it.fieldId == 8) it.copy(rawBits = 15_001u) else it
+        })
+        assertEquals(null, store.accept(timed, 100L, 90L, timestampUncertaintyNanos = 4_000_000L))
+        assertEquals(19_001_000L,
+            (store.snapshot.ms5611 as SensorState.Available).sample.timestampUncertaintyNanos)
+    }
+
+    @Test
+    fun `legacy sensor values remain visible without certifying unknown acquisition timing`() {
+        val store = TelemetryStore(1013.25)
+        val legacy = msSample(1u).copy(fields = msSample(1u).fields.filter { it.fieldId != 8 })
+        assertEquals(null, store.accept(legacy, 100L))
+        assertEquals(Long.MAX_VALUE,
+            (store.snapshot.ms5611 as SensorState.Available).sample.timestampUncertaintyNanos)
+    }
+
+    @Test
+    fun `unbounded firmware timing sentinel stays unknown and addition cannot overflow`() {
+        for (clockBound in listOf(1L, Long.MAX_VALUE)) {
+            val store = TelemetryStore(1013.25)
+            val sample = msSample(1u).copy(fields = msSample(1u).fields.map {
+                if (it.fieldId == 8) it.copy(rawBits = UInt.MAX_VALUE) else it
+            })
+            assertEquals(null, store.accept(sample, 100L, timestampUncertaintyNanos = clockBound))
+            assertEquals(Long.MAX_VALUE,
+                (store.snapshot.ms5611 as SensorState.Available).sample.timestampUncertaintyNanos)
+        }
+        val store = TelemetryStore(1013.25)
+        val sample = msSample(1u).copy(fields = msSample(1u).fields.map {
+            if (it.fieldId == 8) it.copy(rawBits = 1u) else it
+        })
+        assertEquals(null, store.accept(sample, 100L, timestampUncertaintyNanos = Long.MAX_VALUE))
+        assertEquals(Long.MAX_VALUE,
+            (store.snapshot.ms5611 as SensorState.Available).sample.timestampUncertaintyNanos)
+    }
+
+    @Test
+    fun `malformed or duplicated timing fields cannot replace a good measurement`() {
+        val store = TelemetryStore(1013.25)
+        store.accept(msSample(1u), 100L)
+        val retained = store.snapshot.ms5611
+        val second = msSample(2u)
+        for (fields in listOf(
+            second.fields + RawSensorField(8, RawSensorFieldType.UNSIGNED_32, 1u),
+            second.fields.map { if (it.fieldId == 8) it.copy(type = RawSensorFieldType.SIGNED_32) else it },
+        )) {
+            assertEquals(SensorErrorCode.INVALID_PAYLOAD, store.accept(second.copy(fields = fields), 110L)?.code)
+            assertEquals(retained, store.snapshot.ms5611)
+        }
+    }
+
+    @Test
+    fun `new sequence cannot refresh repeated or regressing acquisition time`() {
+        val store = TelemetryStore(1013.25)
+        val first = msSample(sequence = 1u)
+        store.accept(first, 100L, observedAtMillis = 90L, timestampUncertaintyNanos = 5_000_000L)
+        val retained = store.snapshot.ms5611
+        for (timestamp in listOf(first.deviceTimestampUs, first.deviceTimestampUs - 1uL)) {
+            val error = store.accept(first.copy(sequence = 2u, deviceTimestampUs = timestamp), 200L)
+            assertEquals(SensorErrorCode.NOT_FRESH, error?.code)
+            assertEquals(retained, store.snapshot.ms5611)
+        }
+        assertEquals(5_000_000L, (retained as SensorState.Available).sample.timestampUncertaintyNanos)
+        store.updateSensorHealth(601L, staleAfterMillis = 500L, firstSampleTimeoutMillis = 1_000L)
+        assertTrue(store.snapshot.ms5611 is SensorState.Stale)
+    }
+
+    @Test
+    fun `clock resynchronization cannot move accepted host evidence backward`() {
+        val store = TelemetryStore(1013.25)
+        store.accept(msSample(1u), 100L, observedAtMillis = 90L)
+        val error = store.accept(msSample(2u), 110L, observedAtMillis = 80L)
+        assertEquals(SensorErrorCode.NOT_FRESH, error?.code)
+        assertEquals(90L, (store.snapshot.ms5611 as SensorState.Available).sample.observedAtElapsedRealtimeMillis)
+        assertEquals(null, store.accept(msSample(3u), 120L, observedAtMillis = 100L))
+    }
+
     /**
      * Runs the validSensorsBecomeAvailableWithExactUnits operation.
      */
@@ -414,7 +495,10 @@ class TelemetryStoreTest {
 
             val error = store.accept(rejectedSample, 150L)
 
-            assertEquals(SensorErrorCode.INVALID_PAYLOAD, error?.code)
+            assertEquals(
+                if (rejectedSample.sequence == 1u) SensorErrorCode.NOT_FRESH else SensorErrorCode.INVALID_PAYLOAD,
+                error?.code,
+            )
             assertTrue(store.snapshot.groundRange is SensorState.AwaitingFirstSample)
             store.updateSensorHealth(
                 nowMillis = 1_101L,
@@ -455,7 +539,7 @@ class TelemetryStoreTest {
     fun duplicateSampleSequenceIsRejectedAndDoesNotReplaceLastGoodValue() {
         val store = TelemetryStore(1013.25)
         store.accept(shtSample(sequence = 5u), 10L)
-        store.accept(shtSample(sequence = 5u), 20L)
+        store.accept(shtSample(sequence = 5u).copy(deviceTimestampUs = 9_000uL), 20L)
         val failed = store.snapshot.sht30 as SensorState.Failed
         assertEquals(SensorErrorCode.INVALID_PAYLOAD, failed.error.code)
         assertEquals(5L, failed.lastSample?.sequence)
@@ -658,13 +742,14 @@ class TelemetryStoreTest {
         sensorId = 1,
         instanceId = 0,
         sequence = sequence,
-        deviceTimestampUs = 1_000uL,
+        deviceTimestampUs = 1_000uL + sequence.toULong(),
         validityFlags = validity,
         qualityFlags = 0x01u,
         healthFlags = health,
         fields = listOf(
             RawSensorField(1, RawSensorFieldType.SIGNED_32, 23_456.toUInt()),
             RawSensorField(2, RawSensorFieldType.UNSIGNED_32, 50_123u),
+            RawSensorField(8, RawSensorFieldType.UNSIGNED_32, 0u),
         ),
     )
 
@@ -679,13 +764,14 @@ class TelemetryStoreTest {
         sensorId = 2,
         instanceId = 0,
         sequence = sequence,
-        deviceTimestampUs = 1_100uL,
+        deviceTimestampUs = 1_100uL + sequence.toULong(),
         validityFlags = 0x1Fu,
         qualityFlags = 0x01u,
         healthFlags = health,
         fields = listOf(
             RawSensorField(3, RawSensorFieldType.SIGNED_32, pressurePa.toUInt()),
             RawSensorField(4, RawSensorFieldType.SIGNED_32, 22_340u),
+            RawSensorField(8, RawSensorFieldType.UNSIGNED_32, 0u),
         ),
     )
 
@@ -702,13 +788,14 @@ class TelemetryStoreTest {
             sensorId = 3,
             instanceId = instance,
             sequence = sequence,
-            deviceTimestampUs = 1_200uL + instance.toULong(),
+            deviceTimestampUs = 1_200uL + instance.toULong() + sequence.toULong(),
             validityFlags = if (eligible) 0x1Du else 0x0Du,
             qualityFlags = 0x01u,
             healthFlags = health,
             fields = listOf(
                 RawSensorField(5, RawSensorFieldType.UNSIGNED_32, distanceMm.toUInt()),
                 RawSensorField(6, RawSensorFieldType.UNSIGNED_32, status.toUInt()),
+                RawSensorField(8, RawSensorFieldType.UNSIGNED_32, 0u),
                 RawSensorField(
                     7,
                     RawSensorFieldType.UNSIGNED_32,

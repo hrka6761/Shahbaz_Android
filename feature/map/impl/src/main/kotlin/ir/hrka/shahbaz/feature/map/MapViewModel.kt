@@ -743,6 +743,7 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
             LOCATION_UPDATE_INTERVAL_MILLIS,
         )
             .setMinUpdateIntervalMillis(LOCATION_FASTEST_INTERVAL_MILLIS)
+            .setMaxUpdateDelayMillis(0L)
             .setWaitForAccurateLocation(true)
             .build()
 
@@ -853,6 +854,12 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
     private fun acceptLocation(location: Location) {
         if (!isForeground || !hasFineLocationPermission()) return
         if (!location.latitude.isFinite() || !location.longitude.isFinite()) return
+        if (!isUsableLocationObservation(
+                observedAtNanos = location.elapsedRealtimeNanos,
+                nowNanos = SystemClock.elapsedRealtimeNanos(),
+                previousObservedAtNanos = _uiState.value.phoneLocationFix?.observedAtElapsedRealtimeNanos,
+            )
+        ) return
         val coordinate = runCatching {
             GeoCoordinate(location.latitude, location.longitude)
         }.getOrNull() ?: return
@@ -872,7 +879,7 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
 
         locationTimeoutJob?.cancel()
         locationStaleJob?.cancel()
-        lastLocationElapsedRealtimeMillis = SystemClock.elapsedRealtime()
+        lastLocationElapsedRealtimeMillis = location.elapsedRealtimeNanos / 1_000_000L
         val existing = _uiState.value.origin
         val shouldRefreshName = existing == null ||
             !existing.hasResolvedName ||
@@ -892,9 +899,15 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
                         null
                     },
                     observedAtElapsedRealtimeNanos = observedAtNanos,
+                    timestampUncertaintyNanos = if (location.hasElapsedRealtimeUncertaintyNanos()) {
+                        location.elapsedRealtimeUncertaintyNanos
+                            .takeIf { it.isFinite() && it >= 0.0 }
+                            ?.let { kotlin.math.ceil(it).toLong() } ?: Long.MAX_VALUE
+                    } else 0L,
                 )
             }
 
+        val previousLocationStatus = _uiState.value.locationStatus
         _uiState.update {
             it.copy(
                 locationStatus = LocationStatus.READY,
@@ -908,12 +921,14 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
                 phoneSpeedStatus = phoneSpeedStatus,
             )
         }
-        FlightBlackBox.record(
-            type = FbbEventType.STATE,
-            description = "locationStatus -> ${_uiState.value.locationStatus}",
-            cause = accepted,
-            persistence = FbbPersistence.IMPORTANT,
-        )
+        if (previousLocationStatus != LocationStatus.READY) {
+            FlightBlackBox.record(
+                type = FbbEventType.STATE,
+                description = "locationStatus -> ${_uiState.value.locationStatus}",
+                cause = accepted,
+                persistence = FbbPersistence.IMPORTANT,
+            )
+        }
         scheduleLocationStaleCheck()
 
         if (shouldRefreshName) resolveOriginName(coordinate)
@@ -1399,16 +1414,16 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
     /** Timing, distance, and output bounds used by map state orchestration. */
     private companion object {
         /** Desired interval between high-accuracy continuous location updates. */
-        const val LOCATION_UPDATE_INTERVAL_MILLIS = 5_000L
+        const val LOCATION_UPDATE_INTERVAL_MILLIS = 200L
 
         /** Fastest interval at which continuous location updates may be delivered. */
-        const val LOCATION_FASTEST_INTERVAL_MILLIS = 2_000L
+        const val LOCATION_FASTEST_INTERVAL_MILLIS = 100L
 
         /** Maximum duration of a one-shot current-location request. */
         const val CURRENT_LOCATION_TIMEOUT_MILLIS = 20_000L
 
         /** Maximum age accepted for a cached location returned by a one-shot request. */
-        const val MAX_CACHED_LOCATION_AGE_MILLIS = 10_000L
+        const val MAX_CACHED_LOCATION_AGE_MILLIS = 1_000L
 
         /** Maximum age for retaining an origin while the app is backgrounded. */
         const val MAX_RETAINED_LOCATION_AGE_MILLIS = 15_000L

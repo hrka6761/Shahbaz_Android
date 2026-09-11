@@ -5,6 +5,7 @@ import kotlin.math.acos
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
@@ -64,15 +65,17 @@ data class Vector3d(
     )
 
     /** Returns the Euclidean length of this vector. */
-    fun norm(): Double = sqrt(dot(this))
+    fun norm(): Double = hypot(hypot(x, y), z)
 
     /** Returns the largest absolute component. */
     fun maxAbsComponent(): Double = max(abs(x), max(abs(y), abs(z)))
 
     /** Returns a unit-length copy, or [ZERO] when this vector is too close to zero. */
     fun normalized(): Vector3d {
-        val n = norm()
-        return if (n > 1e-9) this / n else ZERO
+        if (norm() <= 1e-9) return ZERO
+        val scale = maxAbsComponent()
+        val scaled = this / scale
+        return scaled / scaled.norm()
     }
 
     /** Clamps every component symmetrically to the absolute limits in [maximum]. */
@@ -146,12 +149,20 @@ data class Quaterniond(
 
     /** Returns a unit-length quaternion, or [IDENTITY] when the magnitude is too small. */
     fun normalized(): Quaterniond {
-        val n = norm()
-        return if (n > 1e-9) Quaterniond(w / n, x / n, y / n, z / n) else IDENTITY
+        if (norm() <= 1e-9) return IDENTITY
+        // Normalize scaled components: the true magnitude may overflow even though every
+        // externally supplied component is finite and its represented rotation is valid.
+        val scale = maxOf(abs(w), abs(x), abs(y), abs(z))
+        val sw = w / scale
+        val sx = x / scale
+        val sy = y / scale
+        val sz = z / scale
+        val magnitude = sqrt(sw * sw + sx * sx + sy * sy + sz * sz)
+        return Quaterniond(sw / magnitude, sx / magnitude, sy / magnitude, sz / magnitude)
     }
 
     /** Returns the quaternion magnitude. */
-    fun norm(): Double = sqrt(w * w + x * x + y * y + z * z)
+    fun norm(): Double = hypot(hypot(w, x), hypot(y, z))
 
     /** Returns the conjugate quaternion. For a unit quaternion, this is the inverse rotation. */
     fun conjugate(): Quaterniond = Quaterniond(w, -x, -y, -z)
@@ -345,10 +356,13 @@ data class GeoPoint(
      * Exposes the altitudeAboveMeanSeaLevelMeters value.
      */
     val altitudeAboveMeanSeaLevelMeters: Double? = null,
+    /** One-standard-deviation vertical accuracy, in metres, when supplied by the provider. */
+    val verticalAccuracyMeters: Double? = null,
 ) {
     init {
         require(latitudeDegrees.isFinite() && latitudeDegrees in -90.0..90.0)
         require(longitudeDegrees.isFinite() && longitudeDegrees in -180.0..180.0)
+        require(verticalAccuracyMeters == null || verticalAccuracyMeters.isFinite() && verticalAccuracyMeters > 0.0)
         require(
             altitudeAboveMeanSeaLevelMeters == null ||
                 altitudeAboveMeanSeaLevelMeters.isFinite(),
@@ -374,9 +388,15 @@ data class TimedSensorValue<out T>(
      * Exposes the timestampNanos value.
      */
     val timestampNanos: Long,
+    /** Measurement standard deviation in the owning field's units; GeoPoint uses horizontal metres. */
+    val standardDeviation: Double? = null,
+    /** Conservative acquisition-clock uncertainty; never a replacement for acquisition time. */
+    val timestampUncertaintyNanos: Long = 0L,
 ) {
     init {
         require(timestampNanos >= 0)
+        require(standardDeviation == null || standardDeviation.isFinite() && standardDeviation > 0.0)
+        require(timestampUncertaintyNanos >= 0)
     }
 }
 
@@ -1190,8 +1210,28 @@ data class FlightControllerConfig(
      * Exposes the velocityTargetToleranceMetersPerSecond value.
      */
     val velocityTargetToleranceMetersPerSecond: Double = 0.25,
+    /** Distinct accepted observations must support completion for this duration. */
+    val targetSettlingTimeMillis: Long = 750,
+    val targetMinimumSettledSamples: Int = 3,
+    /** Release boundary relative to entry tolerance; prevents boundary chatter after settling. */
+    val targetReleaseToleranceMultiplier: Double = 1.5,
+    /** Completion uses |error| + this many standard deviations, never an enlarged arrival radius. */
+    val targetConfidenceMultiplier: Double = 2.0,
+    /** Noise models and time constants; these require airframe/sensor characterization. */
+    val estimation: StateEstimationConfig = StateEstimationConfig(),
 ) {
     init {
+        require(listOf(
+            minimumDtSeconds, maximumDtSeconds,
+            maximumHorizontalVelocityMetersPerSecond, maximumClimbRateMetersPerSecond,
+            maximumDescentRateMetersPerSecond, attitudeTargetToleranceRadians,
+            rateTargetToleranceRadPerSecond, altitudeTargetToleranceMeters,
+            positionTargetToleranceMeters, velocityTargetToleranceMetersPerSecond,
+        ).all { it.isFinite() }) { "Control limits and completion tolerances must be finite" }
+        require(targetSettlingTimeMillis >= 0)
+        require(targetMinimumSettledSamples >= 2)
+        require(targetReleaseToleranceMultiplier.isFinite() && targetReleaseToleranceMultiplier > 1.0)
+        require(targetConfidenceMultiplier.isFinite() && targetConfidenceMultiplier > 0.0)
         require(loopPeriodMillis > 0)
         require(qnhHectopascal in 800.0..1_100.0)
         require(minimumDtSeconds > 0.0 && maximumDtSeconds >= minimumDtSeconds)
@@ -1396,8 +1436,26 @@ data class VehicleStateEstimate(
     val groundRangeObservedAtNanos: Long? = null,
     /** Timestamp of [groundRelativeVerticalVelocityMetersPerSecond]. */
     val groundRelativeVerticalVelocityObservedAtNanos: Long? = null,
+    /** Predicted altitude sigma, including the immutable origin observation and systematic floor. */
+    val altitudeStandardDeviationMeters: Double? = null,
+    val verticalVelocityStandardDeviationMetersPerSecond: Double? = null,
+    /** Conservative horizontal radial RMS uncertainty, including north/east and origin error. */
+    val horizontalPositionStandardDeviationMeters: Double? = null,
+    /** Horizontal velocity radial RMS uncertainty, combining north/east covariance. */
+    val horizontalVelocityStandardDeviationMetersPerSecond: Double? = null,
+    val groundRangeStandardDeviationMeters: Double? = null,
+    val groundRelativeVerticalVelocityStandardDeviationMetersPerSecond: Double? = null,
+    /** Assumed/provider attitude uncertainty; this is not an inertial bias estimate. */
+    val attitudeStandardDeviationRadians: Double? = null,
+    val angularVelocityStandardDeviationRadPerSecond: Double? = null,
 ) {
     init {
+        require(listOfNotNull(
+            altitudeStandardDeviationMeters, verticalVelocityStandardDeviationMetersPerSecond,
+            horizontalPositionStandardDeviationMeters, horizontalVelocityStandardDeviationMetersPerSecond,
+            groundRangeStandardDeviationMeters, groundRelativeVerticalVelocityStandardDeviationMetersPerSecond,
+            attitudeStandardDeviationRadians, angularVelocityStandardDeviationRadPerSecond,
+        ).all { it.isFinite() && it >= 0.0 })
         require(attitudeBodyToNed.norm() > 1e-9)
         require(altitudeAboveOriginMeters == null || altitudeAboveOriginMeters.isFinite())
         require(verticalVelocityMetersPerSecond == null || verticalVelocityMetersPerSecond.isFinite())

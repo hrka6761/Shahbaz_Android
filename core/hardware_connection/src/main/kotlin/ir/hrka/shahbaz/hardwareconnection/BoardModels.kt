@@ -34,6 +34,8 @@ data class HardwareConnectionConfig(
      * Exposes the sensorTimestampFutureToleranceMillis value.
      */
     val sensorTimestampFutureToleranceMillis: Long = 500,
+    /** Conservative combined phone/board oscillator drift assumption, to be hardware-calibrated. */
+    val relativeClockDriftPartsPerMillion: UInt = 100u,
     /**
      * Exposes the firstSensorSampleTimeoutMillis value.
      */
@@ -542,7 +544,13 @@ data class SensorSample<out T>(
     val quality: SensorSampleQuality,
     /** TimeSync-mapped host time at which the board acquired this measurement. */
     val observedAtElapsedRealtimeMillis: Long = receivedAtElapsedRealtimeMillis,
-)
+    /** Acquisition half-window + clock-mapping bound; MAX_VALUE means producer timing unknown. */
+    val timestampUncertaintyNanos: Long = 0L,
+) {
+    init {
+        require(timestampUncertaintyNanos >= 0L)
+    }
+}
 
 /**
  * Documents the SensorSampleQuality type and the role it plays in this module.

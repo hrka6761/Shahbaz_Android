@@ -9,6 +9,17 @@ import org.junit.Test
 
 class ActuatorCommandGuardTest {
     @Test
+    fun `queued output is revoked by stop close and reconnect before encoding`() {
+        val admittedGeneration = 7L
+        assertTrue(isCurrentActuatorSubmission(admittedGeneration, 7L, started = true, closed = false))
+        assertFalse(isCurrentActuatorSubmission(admittedGeneration, 7L, started = false, closed = false))
+        assertFalse(isCurrentActuatorSubmission(admittedGeneration, 7L, started = true, closed = true))
+        // Readiness in a replacement USB session cannot authorize an old queued request.
+        assertFalse(isCurrentActuatorSubmission(admittedGeneration, 8L, started = true, closed = false))
+        assertTrue(isCurrentActuatorSubmission(8L, 8L, started = true, closed = false))
+    }
+
+    @Test
     fun `ack tracker bounds ordinary traffic while allowing a safety override`() {
         val tracker = ActuatorAcknowledgementTracker(maximumPending = 2)
 

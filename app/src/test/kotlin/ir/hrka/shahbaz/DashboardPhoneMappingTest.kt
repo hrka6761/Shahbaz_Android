@@ -66,6 +66,7 @@ class DashboardPhoneMappingTest {
                 coordinate = coordinate,
                 horizontalAccuracyMeters = 2.5,
                 observedAtElapsedRealtimeNanos = 123_456L,
+                timestampUncertaintyNanos = 12_000L,
             ),
         ).toAutopilotNavigationFix()
 
@@ -73,6 +74,7 @@ class DashboardPhoneMappingTest {
         assertEquals(coordinate, result.coordinate)
         assertEquals(2.5, result.horizontalAccuracyMeters, 0.0)
         assertEquals(123_456L, result.observedAtNanos)
+        assertEquals(12_000L, result.timestampUncertaintyNanos)
     }
 
     /** Missing accuracy, stale status, or a mismatched origin cannot become a flight fix. */

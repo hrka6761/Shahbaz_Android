@@ -10,6 +10,37 @@ import org.junit.Test
 /** Boundary and invariant tests for every public neutral contract family. */
 class FlightContractsTest {
     @Test
+    fun `large finite quaternion retains its rotation instead of normalizing to zero`() {
+        val q = Quaterniond(Double.MAX_VALUE, Double.MAX_VALUE, 0.0, 0.0).normalized()
+        assertEquals(1.0, q.norm(), 1e-12)
+        val rotated = q.rotate(Vector3d(0.0, 1.0, 0.0))
+        assertEquals(0.0, rotated.y, 1e-12)
+        assertEquals(1.0, rotated.z, 1e-12)
+        assertEquals(kotlin.math.sqrt(2.0), Vector3d(1e300, 1e300, 0.0).norm() / 1e300, 1e-12)
+        assertEquals(1e-200, Vector3d(1e-200, 0.0, 0.0).norm(), 0.0)
+    }
+
+    @Test
+    fun `unknown estimator uncertainty is distinct from exact fixture truth`() {
+        assertEquals(null, VehicleStateEstimate().horizontalPositionStandardDeviationMeters)
+        val constructors: List<(Double) -> VehicleStateEstimate> = listOf(
+            { VehicleStateEstimate(altitudeStandardDeviationMeters = it) },
+            { VehicleStateEstimate(verticalVelocityStandardDeviationMetersPerSecond = it) },
+            { VehicleStateEstimate(horizontalPositionStandardDeviationMeters = it) },
+            { VehicleStateEstimate(horizontalVelocityStandardDeviationMetersPerSecond = it) },
+            { VehicleStateEstimate(groundRangeStandardDeviationMeters = it) },
+            { VehicleStateEstimate(groundRelativeVerticalVelocityStandardDeviationMetersPerSecond = it) },
+        )
+        constructors.forEach { construct ->
+            construct(0.0)
+            construct(0.1)
+            listOf(-0.1, Double.NaN, Double.POSITIVE_INFINITY).forEach { invalid ->
+                assertThrows(IllegalArgumentException::class.java) { construct(invalid) }
+            }
+        }
+    }
+
+    @Test
     fun `vector arithmetic and quaternion rotation preserve finite geometry`() {
         val vector = Vector3d(1.0, 2.0, 3.0)
         assertEquals(Vector3d(2.0, 4.0, 6.0), vector * 2.0)

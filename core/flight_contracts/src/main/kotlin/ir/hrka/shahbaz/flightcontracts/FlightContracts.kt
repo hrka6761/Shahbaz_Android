@@ -1,6 +1,8 @@
 package ir.hrka.shahbaz.flightcontracts
 
 import kotlin.math.cos
+import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -15,7 +17,7 @@ data class Vector3d(val x: Double, val y: Double, val z: Double) {
     operator fun times(scale: Double) = Vector3d(x * scale, y * scale, z * scale)
     operator fun div(scale: Double) = Vector3d(x / scale, y / scale, z / scale)
     fun dot(other: Vector3d): Double = x * other.x + y * other.y + z * other.z
-    fun norm(): Double = sqrt(dot(this))
+    fun norm(): Double = hypot(hypot(x, y), z)
 
     companion object {
         val ZERO = Vector3d(0.0, 0.0, 0.0)
@@ -35,14 +37,16 @@ data class Quaterniond(val w: Double, val x: Double, val y: Double, val z: Doubl
         z = w * other.z + x * other.y - y * other.x + z * other.w,
     )
 
-    fun norm(): Double = sqrt(w * w + x * x + y * y + z * z)
+    fun norm(): Double = hypot(hypot(w, x), hypot(y, z))
     fun normalized(): Quaterniond {
-        val magnitude = norm()
-        return if (magnitude > 1e-9) {
-            Quaterniond(w / magnitude, x / magnitude, y / magnitude, z / magnitude)
-        } else {
-            IDENTITY
-        }
+        if (norm() <= 1e-9) return IDENTITY
+        val scale = maxOf(abs(w), abs(x), abs(y), abs(z))
+        val sw = w / scale
+        val sx = x / scale
+        val sy = y / scale
+        val sz = z / scale
+        val magnitude = sqrt(sw * sw + sx * sx + sy * sy + sz * sz)
+        return Quaterniond(sw / magnitude, sx / magnitude, sy / magnitude, sz / magnitude)
     }
     fun conjugate() = Quaterniond(w, -x, -y, -z)
     fun rotate(vector: Vector3d): Vector3d {
@@ -210,6 +214,13 @@ data class VehicleStateEstimate(
     val horizontalVelocityObservedAtNanos: Long? = null,
     val groundRangeObservedAtNanos: Long? = null,
     val groundRelativeVerticalVelocityObservedAtNanos: Long? = null,
+    /** One-sigma estimated uncertainty; null means unknown, never perfect accuracy. */
+    val altitudeStandardDeviationMeters: Double? = null,
+    val verticalVelocityStandardDeviationMetersPerSecond: Double? = null,
+    val horizontalPositionStandardDeviationMeters: Double? = null,
+    val horizontalVelocityStandardDeviationMetersPerSecond: Double? = null,
+    val groundRangeStandardDeviationMeters: Double? = null,
+    val groundRelativeVerticalVelocityStandardDeviationMetersPerSecond: Double? = null,
 ) {
     init {
         require(attitudeBodyToNed.norm() > 1e-9)
@@ -227,6 +238,16 @@ data class VehicleStateEstimate(
         require(
             groundRelativeVerticalVelocityMetersPerSecond == null ||
                 groundRelativeVerticalVelocityMetersPerSecond.isFinite(),
+        )
+        require(
+            listOfNotNull(
+                altitudeStandardDeviationMeters,
+                verticalVelocityStandardDeviationMetersPerSecond,
+                horizontalPositionStandardDeviationMeters,
+                horizontalVelocityStandardDeviationMetersPerSecond,
+                groundRangeStandardDeviationMeters,
+                groundRelativeVerticalVelocityStandardDeviationMetersPerSecond,
+            ).all { it.isFinite() && it >= 0.0 },
         )
         require(
             listOfNotNull(

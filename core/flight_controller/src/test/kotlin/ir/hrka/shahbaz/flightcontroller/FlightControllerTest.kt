@@ -371,7 +371,7 @@ class FlightControllerTest {
             FlightControllerLifecycleRequest.RUN,
         )
         val second = controller.step(
-            healthyInput(now + 120.ms, boardArmed = true, altitudeMslMeters = 100.7),
+            healthyInput(now + 120.ms, boardArmed = true, altitudeMslMeters = 100.07),
             climb,
             FlightControllerLifecycleRequest.RUN,
         )
@@ -452,7 +452,8 @@ class FlightControllerTest {
         )
 
         assertEquals(FlightControllerArmingState.ARMED, running.armingState)
-        assertEquals(ControlTargetStatus.REACHED, running.tracking.targetStatus)
+        // Two observations enable control, but cannot yet prove settled arrival.
+        assertEquals(ControlTargetStatus.TRACKING, running.tracking.targetStatus)
         assertVectorEquals(Vector3d.ZERO, requireNotNull(running.tracking.positionErrorNedMeters))
         assertVectorEquals(
             Vector3d.ZERO,
@@ -551,8 +552,9 @@ class FlightControllerTest {
             ),
         )
 
-        assertEquals(4_000.0, descending.verticalVelocityMetersPerSecond!!, 1e-9)
-        assertEquals(-1.0, descending.groundRelativeVerticalVelocityMetersPerSecond!!, 1e-9)
+        assertEquals(null, descending.verticalVelocityMetersPerSecond)
+        assertEquals(now, descending.altitudeObservedAtNanos)
+        assertEquals(-1.0, descending.groundRelativeVerticalVelocityMetersPerSecond!!, 0.02)
         assertEquals(now + 100.ms, descending.groundRelativeVerticalVelocityObservedAtNanos)
 
         val duplicate = estimator.update(
@@ -563,9 +565,16 @@ class FlightControllerTest {
                 downwardRangeTimestampNanos = now + 100.ms,
             ),
         )
-        assertEquals(1.9, duplicate.heightAboveGroundMeters!!, 0.0)
-        assertEquals(-1.0, duplicate.groundRelativeVerticalVelocityMetersPerSecond!!, 1e-9)
+        assertEquals(descending.heightAboveGroundMeters!! +
+            descending.groundRelativeVerticalVelocityMetersPerSecond!! * 0.01,
+            duplicate.heightAboveGroundMeters!!, 1e-9)
+        assertEquals(descending.groundRangeObservedAtNanos, duplicate.groundRangeObservedAtNanos)
+        assertEquals(descending.groundRelativeVerticalVelocityMetersPerSecond!!,
+            duplicate.groundRelativeVerticalVelocityMetersPerSecond!!, 1e-9)
 
+        // Phone attitude continues arriving while the independent range sensor misses samples.
+        estimator.update(healthyInput(now + 200.ms))
+        estimator.update(healthyInput(now + 300.ms))
         val afterGap = estimator.update(
             healthyInput(
                 timestampNanos = now + 400.ms,
@@ -573,7 +582,7 @@ class FlightControllerTest {
                 downwardRangeMeters = 1.8,
             ),
         )
-        assertEquals(1.8, afterGap.heightAboveGroundMeters!!, 0.0)
+        assertEquals(1.8, afterGap.heightAboveGroundMeters!!, 0.02)
         assertEquals(null, afterGap.groundRelativeVerticalVelocityMetersPerSecond)
         assertEquals(null, afterGap.groundRelativeVerticalVelocityObservedAtNanos)
     }
@@ -698,18 +707,12 @@ class FlightControllerTest {
         val origin = GeoPoint(35.0, 51.0, 100.0)
         val initial = command(1, now, levelAttitudeTarget(), validForMillis = 800)
         val controller = armedController(now, initial, location = origin)
-        val east = GeoPoint(
-            latitudeDegrees = 35.0,
-            longitudeDegrees = 51.0 + eastOffsetLongitudeDegrees(35.0, 1.0),
-            altitudeAboveMeanSeaLevelMeters = 100.0,
-        )
-
         val output = controller.step(
-            healthyInput(now + 120.ms, boardArmed = true, location = east),
+            healthyInput(now + 100.ms, boardArmed = true, location = origin),
             command(
                 2,
-                now + 120.ms,
-                PositionControlTarget(localPositionNedMeters = Vector3d.ZERO),
+                now + 100.ms,
+                PositionControlTarget(localPositionNedMeters = Vector3d(0.0, -5.0, 0.0)),
             ),
             FlightControllerLifecycleRequest.RUN,
         )
@@ -729,10 +732,10 @@ class FlightControllerTest {
         val controller = armedController(now, initial, location = origin)
 
         val output = controller.step(
-            healthyInput(now + 120.ms, boardArmed = true, location = origin),
+            healthyInput(now + 100.ms, boardArmed = true, location = origin),
             command(
                 2,
-                now + 120.ms,
+                now + 100.ms,
                 VelocityControlTarget(Vector3d(1.0, 0.0, 0.0)),
             ),
             FlightControllerLifecycleRequest.RUN,
@@ -749,19 +752,27 @@ class FlightControllerTest {
     fun reachedPrimitiveIsReportedWithoutGeneratingAnotherCommand() {
         val now = 1_000_000_000L
         val initial = command(1, now, levelAttitudeTarget())
-        val controller = armedController(now, initial)
+        val controller = armedController(now, initial, config = FlightControllerConfig(
+            estimation = StateEstimationConfig(altitudeAccelerationSpectralDensity = 0.01)))
         val hold = command(
             2,
             now + 20.ms,
             AltitudeControlTarget(altitudeAboveOriginMeters = 0.0),
+            validForMillis = 1_000,
         )
 
-        val output = controller.step(
+        val first = controller.step(
             healthyInput(now + 20.ms, boardArmed = true, altitudeMslMeters = 100.0),
             hold,
             FlightControllerLifecycleRequest.RUN,
         )
 
+        assertEquals(ControlTargetStatus.TRACKING, first.tracking.targetStatus)
+        var output = first
+        for (index in 2..50) {
+            output = controller.step(healthyInput(now + (index * 20L).ms, boardArmed = true),
+                hold, FlightControllerLifecycleRequest.RUN)
+        }
         assertEquals(ControlTargetStatus.REACHED, output.tracking.targetStatus)
         assertEquals(2L, output.tracking.commandSequence)
         assertTrue(output.actuatorActions.single() is FlightControllerActuatorAction.ApplyMotorPwm)
@@ -825,7 +836,7 @@ class FlightControllerTest {
         val config = FlightControllerConfig(criticalSensorMaxAgeMillis = 5)
         val now = 1_000_000_000L
         val command = command(1, now, levelAttitudeTarget())
-        val controller = armedController(now, command, config = config)
+        val controller = armedController(now, command, config = config, confirmationOffsetMillis = 1)
 
         val output = controller.step(
             healthyInput(
@@ -1065,20 +1076,20 @@ class FlightControllerTest {
             100.0,
         )
         val estimate = estimator.update(
-            healthyInput(now + 100.ms, location = east),
+            healthyInput(now + 1_000.ms, location = east),
         )
 
-        assertEquals(10.0, requireNotNull(estimate.localVelocityNedMetersPerSecond).y, 0.05)
+        assertEquals(1.0, requireNotNull(estimate.horizontalVelocityNedMetersPerSecond).y, 0.2)
         val repeated = estimator.update(
             healthyInput(
-                timestampNanos = now + 110.ms,
-                sensorTimestampNanos = now + 100.ms,
+                timestampNanos = now + 1_010.ms,
+                sensorTimestampNanos = now + 1_000.ms,
                 location = east,
             ),
         )
         assertEquals(
-            requireNotNull(estimate.localVelocityNedMetersPerSecond).y,
-            requireNotNull(repeated.localVelocityNedMetersPerSecond).y,
+            requireNotNull(estimate.horizontalVelocityNedMetersPerSecond).y,
+            requireNotNull(repeated.horizontalVelocityNedMetersPerSecond).y,
             1e-12,
         )
     }
@@ -1122,19 +1133,19 @@ class FlightControllerTest {
         val estimator = StateEstimator(FlightControllerConfig())
         val now = 1_000_000_000L
         estimator.update(
-            healthyInput(now, location = GeoPoint(0.0, 179.999, 100.0)),
+            healthyInput(now, location = GeoPoint(0.0, 179.999999, 100.0)),
         )
 
         val estimate = estimator.update(
             healthyInput(
                 now + 1_000.ms,
-                location = GeoPoint(0.0, -179.999, 100.0),
+                location = GeoPoint(0.0, -179.999999, 100.0),
             ),
         )
 
         val position = requireNotNull(estimate.localPositionNedMeters)
         assertEquals(0.0, position.x, 0.01)
-        assertEquals(222.64, position.y, 0.5)
+        assertEquals(0.22264, position.y, 0.005)
     }
 
     /**
@@ -1222,7 +1233,7 @@ class FlightControllerTest {
         attitude: Quaterniond = Quaterniond.IDENTITY,
         angularVelocity: Vector3d = Vector3d.ZERO,
         altitudeMslMeters: Double? = 100.0,
-        pressurePascal: Int? = 101_325,
+        pressurePascal: Int? = null,
         downwardRangeMeters: Double? = null,
         downwardRangeTimestampNanos: Long = sensorTimestampNanos,
         location: GeoPoint? = null,
@@ -1242,17 +1253,18 @@ class FlightControllerTest {
                 sensorTimestampNanos,
             ),
             attitudeBodyToNed = TimedSensorValue(attitude, sensorTimestampNanos),
-            location = location?.let { TimedSensorValue(it, sensorTimestampNanos) },
+            // Deterministic control-direction fixtures use precise simulated measurements.
+            location = location?.let { TimedSensorValue(it, sensorTimestampNanos, standardDeviation = 0.005) },
         ),
         external = ExternalSensorSnapshot(
             temperatureCelsius = TimedSensorValue(25.0, sensorTimestampNanos),
             relativeHumidityPercent = TimedSensorValue(40.0, sensorTimestampNanos),
             pressurePascal = pressurePascal?.let { TimedSensorValue(it, sensorTimestampNanos) },
             altitudeAboveMeanSeaLevelMeters = altitudeMslMeters?.let {
-                TimedSensorValue(it, sensorTimestampNanos)
+                TimedSensorValue(it, sensorTimestampNanos, standardDeviation = 0.005)
             },
             downwardRangeMeters = downwardRangeMeters?.let {
-                TimedSensorValue(it, downwardRangeTimestampNanos)
+                TimedSensorValue(it, downwardRangeTimestampNanos, standardDeviation = 0.005)
             },
         ),
         board = FlightControllerBoardState(

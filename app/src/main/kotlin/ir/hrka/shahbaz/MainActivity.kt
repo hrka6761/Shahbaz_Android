@@ -626,6 +626,7 @@ internal fun MapUiState.toAutopilotNavigationFix(): AutopilotNavigationFix? {
         coordinate = fix.coordinate,
         horizontalAccuracyMeters = accuracy,
         observedAtNanos = fix.observedAtElapsedRealtimeNanos,
+        timestampUncertaintyNanos = fix.timestampUncertaintyNanos,
     )
 }
 

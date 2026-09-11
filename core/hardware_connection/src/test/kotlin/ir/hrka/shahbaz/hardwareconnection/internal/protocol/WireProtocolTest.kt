@@ -12,6 +12,29 @@ import org.junit.Test
  * Documents the WireProtocolTest type and the role it plays in this module.
  */
 class WireProtocolTest {
+    @Test
+    fun `clock uncertainty retains asymmetric round trip and grows with oscillator drift`() {
+        var now = 10_000uL
+        val session = BoardProtocolSession { now }
+        session.attach()
+        session.buildTimeSync()
+        now = 15_000uL
+        val frame = (session.feed(deviceFrame(
+            MessageType.TIME_SYNC_RESPONSE,
+            sequence = 1u,
+            senderUs = 1_020uL,
+            payload = u64(10_000uL) + u64(1_000uL) + u64(1_020uL) + u64(99uL),
+        )).single() as BoardProtocolSession.Event.FrameReceived).frame
+        session.acceptTimeSync(frame, now)
+        val initial = session.telemetryTimestampUncertaintyNanos(now)
+        // 4,980us unknown transport asymmetry + 1,000us public-time quantization + drift.
+        assertTrue(initial >= 5_980_000L)
+        val later = session.telemetryTimestampUncertaintyNanos(now + 10_000_000uL)
+        assertEquals(1_000_000L, later - initial)
+        session.detach()
+        assertThrows(ProtocolException::class.java) { session.telemetryTimestampUncertaintyNanos(now) }
+    }
+
     /**
      * Runs the crcAndCobsMatchCanonicalVectors operation.
      */

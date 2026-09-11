@@ -52,22 +52,26 @@ internal class GroundRangeLandingAid(
     private var groundProximityLatched = false
     private var consecutiveAcceptedSamples = 0
     private var lastAcceptedObservedAtNanos: Long? = null
+    private var lastAcceptedTimeUncertaintyNanos = 0L
     private var lastAcceptedVerticalDistanceMeters: Double? = null
     private var lastVerticalVelocityMetersPerSecond: Double? = null
     private var targetVerticalDistanceMeters: Double? = null
     private var targetObservedAtNanos: Long? = null
     private var targetClockNeedsRebase = false
+    private var lastDescentFeedForwardMetersPerSecond = 0.0
 
     fun reset() {
         active = false
         groundProximityLatched = false
         consecutiveAcceptedSamples = 0
         lastAcceptedObservedAtNanos = null
+        lastAcceptedTimeUncertaintyNanos = 0L
         lastAcceptedVerticalDistanceMeters = null
         lastVerticalVelocityMetersPerSecond = null
         targetVerticalDistanceMeters = null
         targetObservedAtNanos = null
         targetClockNeedsRebase = false
+        lastDescentFeedForwardMetersPerSecond = 0.0
     }
 
     fun update(
@@ -96,6 +100,11 @@ internal class GroundRangeLandingAid(
         val observedAt = requireNotNull(observation).observedAtNanos
         val priorObservedAt = lastAcceptedObservedAtNanos
         val isNewSample = priorObservedAt == null || observedAt > priorObservedAt
+        val sampleGap = priorObservedAt != null &&
+            observedAt - priorObservedAt > millisToNanos(config.groundRangeMaximumSampleGapMillis)
+        // A stalled caller may never deliver an explicit missing observation. A source-time gap
+        // still contains no valid descent evidence and must never become downward catch-up.
+        if (active && sampleGap) targetClockNeedsRebase = true
 
         if (isNewSample) {
             val priorDistance = lastAcceptedVerticalDistanceMeters
@@ -118,34 +127,38 @@ internal class GroundRangeLandingAid(
                 1
             }
             lastAcceptedObservedAtNanos = observedAt
+            lastAcceptedTimeUncertaintyNanos = observation.timestampUncertaintyNanos
             lastAcceptedVerticalDistanceMeters = verticalDistance
-            if (sampleVelocity != null) lastVerticalVelocityMetersPerSecond = sampleVelocity
+            lastVerticalVelocityMetersPerSecond = sampleVelocity.takeIf { continuous }
         }
 
         if (!groundProximityLatched && verticalDistance > config.groundRangeEngageHeightMeters) {
             return GroundRangeLandingDecision(LandingRangeAidState.INACTIVE)
         }
         groundProximityLatched = true
+        // Acquisition arrests descent at one fixed clearance. Replacing this hold target with
+        // each raw range sample would turn optical noise into commanded vertical movement.
+        if (targetVerticalDistanceMeters == null) targetVerticalDistanceMeters = verticalDistance
 
         if (!active) {
             if (
                 consecutiveAcceptedSamples >= config.groundRangeRequiredConsecutiveSamples
             ) {
                 active = true
-                targetVerticalDistanceMeters = verticalDistance
                 targetObservedAtNanos = observedAt
             } else {
                 return GroundRangeLandingDecision(
                     state = LandingRangeAidState.ACQUIRING,
                     verticalDistanceMeters = verticalDistance,
                     verticalVelocityMetersPerSecond = lastVerticalVelocityMetersPerSecond,
-                    targetVerticalDistanceMeters = verticalDistance,
+                    targetVerticalDistanceMeters = targetVerticalDistanceMeters,
                 )
             }
         }
 
         val previousTarget = requireNotNull(targetVerticalDistanceMeters)
         val priorTargetTimestamp = requireNotNull(targetObservedAtNanos)
+        val rebasing = targetClockNeedsRebase
         val elapsedSeconds = if (
             isNewSample && !targetClockNeedsRebase && observedAt > priorTargetTimestamp
         ) {
@@ -165,6 +178,14 @@ internal class GroundRangeLandingAid(
             targetVerticalDistanceMeters = leadLimitedTarget
             targetObservedAtNanos = observedAt
             targetClockNeedsRebase = false
+            lastDescentFeedForwardMetersPerSecond = if (
+                leadLimitedTarget > config.touchdownGroundRangeMeters && !rebasing &&
+                leadLimitedTarget <= scheduledTarget
+            ) {
+                config.finalDescentRateMetersPerSecond
+            } else {
+                0.0
+            }
         }
         val targetDistance = requireNotNull(targetVerticalDistanceMeters)
         return GroundRangeLandingDecision(
@@ -172,13 +193,8 @@ internal class GroundRangeLandingAid(
             verticalDistanceMeters = verticalDistance,
             verticalVelocityMetersPerSecond = lastVerticalVelocityMetersPerSecond,
             targetVerticalDistanceMeters = targetDistance,
-            descentFeedForwardMetersPerSecond = if (
-                targetDistance > config.touchdownGroundRangeMeters
-            ) {
-                config.finalDescentRateMetersPerSecond
-            } else {
-                0.0
-            },
+            descentFeedForwardMetersPerSecond = if (targetClockNeedsRebase) 0.0 else
+                lastDescentFeedForwardMetersPerSecond,
         )
     }
 
@@ -188,10 +204,17 @@ internal class GroundRangeLandingAid(
         attitudeBodyToNed: Quaterniond,
     ): ObservationValidation {
         if (observation == null) return ObservationValidation(GroundRangeRejection.MISSING)
+        // A repeated acquisition cannot gain freshness by presenting a smaller clock bound.
+        val timeUncertainty = if (observation.observedAtNanos == lastAcceptedObservedAtNanos) {
+            maxOf(observation.timestampUncertaintyNanos, lastAcceptedTimeUncertaintyNanos)
+        } else observation.timestampUncertaintyNanos
         if (
             observation.observedAtNanos > nowNanos ||
             nowNanos - observation.observedAtNanos >
-            millisToNanos(config.maximumGroundRangeAgeMillis)
+            millisToNanos(config.maximumGroundRangeAgeMillis) ||
+            timeUncertainty >
+            millisToNanos(config.maximumGroundRangeAgeMillis) -
+            (nowNanos - observation.observedAtNanos)
         ) {
             return ObservationValidation(GroundRangeRejection.STALE_OR_FUTURE)
         }

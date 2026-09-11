@@ -21,6 +21,7 @@ import ir.hrka.shahbaz.hardwareconnection.internal.AcceptedTimeSyncAction
 import ir.hrka.shahbaz.hardwareconnection.internal.ActuatorAcknowledgementTracker
 import ir.hrka.shahbaz.hardwareconnection.internal.validateQuadXMotorFrame
 import ir.hrka.shahbaz.hardwareconnection.internal.BoundedActuatorSubmissionGate
+import ir.hrka.shahbaz.hardwareconnection.internal.isCurrentActuatorSubmission
 import ir.hrka.shahbaz.hardwareconnection.internal.InitialTimeSyncAction
 import ir.hrka.shahbaz.hardwareconnection.internal.ReenumerationGraceAction
 import ir.hrka.shahbaz.hardwareconnection.internal.TelemetryStore
@@ -125,7 +126,10 @@ class HardwareConnection(
     /**
      * Exposes the session value.
      */
-    private val session = BoardProtocolSession(::elapsedRealtimeMicros)
+    private val session = BoardProtocolSession(
+        maximumClockDriftPartsPerMillion = config.relativeClockDriftPartsPerMillion,
+        monotonicMicros = ::elapsedRealtimeMicros,
+    )
     /**
      * Exposes the telemetryStore value.
      */
@@ -185,7 +189,7 @@ class HardwareConnection(
     /**
      * Stores the mutable generation value.
      */
-    private var generation = 0L
+    @Volatile private var generation = 0L
     /**
      * Stores the mutable linkJob value.
      */
@@ -511,7 +515,10 @@ class HardwareConnection(
             commandName = "MotorFrameCommand",
             commandCount = 1,
             expectedAction = ApplicationAction.MOTOR_FRAME_COMMAND,
-            validateReady = { validateReadyForActuatorOutput() },
+            validateReady = {
+                validateReadyForActuatorOutput() ?: validateMotorBatch(frame)
+                    ?: validateActuatorGenerationTime(generatedAtElapsedRealtimeNanos)
+            },
         ) {
             listOf(session.buildMotorFrameCommand(frame, generatedAtHostMicros))
         }
@@ -519,15 +526,16 @@ class HardwareConnection(
 
     /** Queues servo PWM pulses. Channels are zero-based board servo channels. */
     fun sendServoPulses(pulses: List<BoardServoPulse>): BoardActuatorCommandResult {
-        val batchValidation = validateServoBatch(pulses)
+        val batch = pulses.toList()
+        val batchValidation = validateServoBatch(batch)
         if (batchValidation != null) return batchValidation
         return submitActuatorRequest(
             commandName = "ServoCommand",
-            commandCount = pulses.size,
+            commandCount = batch.size,
             expectedAction = ApplicationAction.SERVO_COMMAND,
-            validateReady = { validateReadyForActuatorOutput() },
+            validateReady = { validateReadyForActuatorOutput() ?: validateServoBatch(batch) },
         ) {
-            pulses.map { pulse -> session.buildServoCommand(pulse.channel, pulse.pulseMicros) }
+            batch.map { pulse -> session.buildServoCommand(pulse.channel, pulse.pulseMicros) }
         }
     }
 
@@ -1380,6 +1388,8 @@ class HardwareConnection(
                     sample,
                     (receivedAtUs / 1_000uL).toLong(),
                     (observedHostUs / 1_000uL).toLong(),
+                    timestampUncertaintyNanos =
+                        session.telemetryTimestampUncertaintyNanos(receivedAtUs),
                 )
                 if (sensorError != null) {
                     FlightBlackBox.record(
@@ -1735,6 +1745,7 @@ class HardwareConnection(
         validateReady: () -> BoardActuatorCommandResult.Rejected?,
         buildCommands: () -> List<BoardProtocolSession.EncodedCommand>,
     ): BoardActuatorCommandResult {
+        val submittedGeneration = generation
         if (closed.get()) {
             return actuatorRejected(BoardActuatorRejection.CLOSED, "$commandName rejected: link is closed")
         }
@@ -1755,6 +1766,10 @@ class HardwareConnection(
             )
         }
         val submission = scope.launch {
+            if (!isCurrentActuatorSubmission(
+                    submittedGeneration, generation, started, closed.get(),
+                ) || validateReady() != null
+            ) return@launch
             val commands = runCatching { buildCommands() }.getOrElse {
                 FlightBlackBox.record(
                     type = FbbEventType.ERROR,
@@ -1806,6 +1821,7 @@ class HardwareConnection(
         expectedAction: ApplicationAction,
         buildCommand: () -> BoardProtocolSession.EncodedCommand,
     ): BoardActuatorCommandResult {
+        val submittedGeneration = generation
         if (closed.get()) {
             return actuatorRejected(BoardActuatorRejection.CLOSED, "$commandName rejected: link is closed")
         }
@@ -1832,6 +1848,10 @@ class HardwareConnection(
             persistence = FbbPersistence.CRITICAL,
         )
         val submission = scope.launch {
+            if (!isCurrentActuatorSubmission(
+                    submittedGeneration, generation, started, closed.get(),
+                ) || !session.attached
+            ) return@launch
             if (actuatorAcknowledgements.containsExpectedAction(expectedAction)) return@launch
             val command = runCatching { buildCommand() }.getOrElse {
                 FlightBlackBox.record(

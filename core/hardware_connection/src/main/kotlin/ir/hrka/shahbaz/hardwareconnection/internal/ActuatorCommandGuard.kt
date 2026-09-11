@@ -3,6 +3,14 @@ package ir.hrka.shahbaz.hardwareconnection.internal
 import ir.hrka.shahbaz.hardwareconnection.internal.protocol.ApplicationAction
 import java.util.concurrent.atomic.AtomicInteger
 
+/** Admission is rechecked on the dispatcher; queued output belongs to its original attachment. */
+internal fun isCurrentActuatorSubmission(
+    submittedGeneration: Long,
+    currentGeneration: Long,
+    started: Boolean,
+    closed: Boolean,
+): Boolean = !closed && started && submittedGeneration == currentGeneration
+
 /** One board command awaiting an explicit Protocol v2 acknowledgement. */
 internal data class PendingActuatorAcknowledgement(
     val sequence: UInt,
