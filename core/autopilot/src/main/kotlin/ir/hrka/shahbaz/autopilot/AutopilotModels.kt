@@ -72,19 +72,19 @@ data class AutopilotLandingObservation(
  * One independently validated downward time-of-flight observation.
  *
  * The composition layer creates this only from the physical Ground VL53L0X instance after its
- * transport schema, optical range status, configured limits, and health flags have all passed.
- * The autopilot still performs freshness, quality, tilt, continuity, and disagreement checks.
+ * transport schema, raw result-status policy, configured limits, and health flags have all passed.
+ * The autopilot still performs freshness, binary Shahbaz eligibility, tilt, continuity, and
+ * disagreement checks. Eligibility is a policy result, not an optical-confidence percentage.
  */
 data class AutopilotGroundRangeObservation(
     val distanceMeters: Double,
-    val signalQualityPercent: Int,
+    val shahbazControlEligible: Boolean,
     val observedAtNanos: Long,
     /** Clock-mapping bound carried unchanged from the board observation. */
     val timestampUncertaintyNanos: Long = 0L,
 ) {
     init {
         require(distanceMeters.isFinite() && distanceMeters > 0.0)
-        require(signalQualityPercent in 0..100)
         require(observedAtNanos >= 0L)
         require(timestampUncertaintyNanos >= 0L)
     }
@@ -208,7 +208,6 @@ data class AutopilotConfig(
     val landingMaximumAccelerationMetersPerSecondSquared: Double = 0.5,
     val maximumGroundRangeAgeMillis: Long = 250L,
     val groundRangeEngageHeightMeters: Double = 2.0,
-    val groundRangeMinimumQualityPercent: Int = 50,
     val groundRangeRequiredConsecutiveSamples: Int = 3,
     val groundRangeMaximumSampleGapMillis: Long = 200L,
     val groundRangeLossGraceMillis: Long = 300L,
@@ -282,7 +281,6 @@ data class AutopilotConfig(
         require(
             groundRangeEngageHeightMeters.isFinite() && groundRangeEngageHeightMeters > 0.0,
         )
-        require(groundRangeMinimumQualityPercent in 1..100)
         require(groundRangeRequiredConsecutiveSamples >= 2)
         require(groundRangeMaximumSampleGapMillis > 0L)
         require(groundRangeLossGraceMillis >= 0L)

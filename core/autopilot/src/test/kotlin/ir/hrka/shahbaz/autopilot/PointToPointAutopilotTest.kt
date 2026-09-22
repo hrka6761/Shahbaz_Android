@@ -458,7 +458,7 @@ class PointToPointAutopilotTest {
                 now,
                 groundRange = AutopilotGroundRangeObservation(
                     distanceMeters = 0.2,
-                    signalQualityPercent = 100,
+                    shahbazControlEligible = true,
                     observedAtNanos = now - 100L.ms,
                     timestampUncertaintyNanos = 151L.ms,
                 ),
@@ -1050,7 +1050,7 @@ class PointToPointAutopilotTest {
 
         val live = AutopilotGroundRangeObservation(
             distanceMeters = 0.2,
-            signalQualityPercent = 100,
+            shahbazControlEligible = true,
             observedAtNanos = ++now,
         )
         val ready = autopilot.step(
@@ -1371,7 +1371,7 @@ class PointToPointAutopilotTest {
         ),
         groundRange: AutopilotGroundRangeObservation? = AutopilotGroundRangeObservation(
             distanceMeters = 0.2,
-            signalQualityPercent = 100,
+            shahbazControlEligible = true,
             observedAtNanos = now,
         ),
         groundRangeSensorOperational: Boolean = true,
@@ -1533,7 +1533,7 @@ class PointToPointAutopilotTest {
                     groundRange = groundRangeDistanceMeters?.let { distance ->
                         AutopilotGroundRangeObservation(
                             distanceMeters = distance,
-                            signalQualityPercent = 100,
+                            shahbazControlEligible = true,
                             observedAtNanos = now,
                         )
                     },

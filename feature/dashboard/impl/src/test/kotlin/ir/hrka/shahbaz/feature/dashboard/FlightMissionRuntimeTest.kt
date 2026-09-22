@@ -36,6 +36,7 @@ import ir.hrka.shahbaz.hardwareconnection.RangefinderRole
 import ir.hrka.shahbaz.hardwareconnection.SensorSample
 import ir.hrka.shahbaz.hardwareconnection.SensorSampleQuality
 import ir.hrka.shahbaz.hardwareconnection.SensorState
+import ir.hrka.shahbaz.hardwareconnection.ShahbazControlEligibility
 import ir.hrka.shahbaz.hardwareconnection.Sht30Telemetry
 import ir.hrka.shahbaz.hardwareconnection.Vl53l0xTelemetry
 import kotlinx.coroutines.Dispatchers
@@ -185,8 +186,8 @@ class FlightMissionRuntimeTest {
         val groundValue = Vl53l0xTelemetry(
             role = RangefinderRole.GROUND,
             distanceMillimeters = 1_234,
-            rawRangeStatus = 0,
-            signalQualityPercent = 87,
+            rawResultRangeStatus = 0,
+            shahbazControlEligibility = ShahbazControlEligibility.ELIGIBLE,
         )
         val live = BoardTelemetrySnapshot(
             groundRange = SensorState.Available(
@@ -209,7 +210,7 @@ class FlightMissionRuntimeTest {
         ).toAutopilotGroundRangeObservation()
 
         assertEquals(1.234, live?.distanceMeters)
-        assertEquals(87, live?.signalQualityPercent)
+        assertTrue(live?.shahbazControlEligible == true)
         assertEquals(123_000_000L, live?.observedAtNanos)
         assertEquals(8_000_000L, live?.timestampUncertaintyNanos)
 

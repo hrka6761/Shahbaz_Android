@@ -10,7 +10,7 @@ import kotlin.math.max
 internal enum class GroundRangeRejection {
     MISSING,
     STALE_OR_FUTURE,
-    LOW_QUALITY,
+    SHAHBAZ_CONTROL_INELIGIBLE,
     EXCESSIVE_TILT,
     OUTSIDE_CONTROL_RANGE,
     TIMESTAMP_REGRESSION,
@@ -218,8 +218,8 @@ internal class GroundRangeLandingAid(
         ) {
             return ObservationValidation(GroundRangeRejection.STALE_OR_FUTURE)
         }
-        if (observation.signalQualityPercent < config.groundRangeMinimumQualityPercent) {
-            return ObservationValidation(GroundRangeRejection.LOW_QUALITY)
+        if (!observation.shahbazControlEligible) {
+            return ObservationValidation(GroundRangeRejection.SHAHBAZ_CONTROL_INELIGIBLE)
         }
         if (observation.distanceMeters > config.groundRangeEngageHeightMeters) {
             return ObservationValidation(GroundRangeRejection.OUTSIDE_CONTROL_RANGE)

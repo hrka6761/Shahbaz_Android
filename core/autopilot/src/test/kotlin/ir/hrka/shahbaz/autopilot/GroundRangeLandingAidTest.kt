@@ -261,10 +261,10 @@ class GroundRangeLandingAidTest {
             1_000.ms,
             observation(1.0, 1_001.ms),
         )
-        val lowQuality = decision(
+        val controlIneligible = decision(
             GroundRangeLandingAid(config),
             1_000.ms,
-            observation(1.0, 1_000.ms, quality = 49),
+            observation(1.0, 1_000.ms, controlEligible = false),
         )
         val tilted = decision(
             GroundRangeLandingAid(config),
@@ -294,7 +294,7 @@ class GroundRangeLandingAidTest {
         val results = listOf(
             stale to GroundRangeRejection.STALE_OR_FUTURE,
             future to GroundRangeRejection.STALE_OR_FUTURE,
-            lowQuality to GroundRangeRejection.LOW_QUALITY,
+            controlIneligible to GroundRangeRejection.SHAHBAZ_CONTROL_INELIGIBLE,
             tilted to GroundRangeRejection.EXCESSIVE_TILT,
             aboveRange to GroundRangeRejection.OUTSIDE_CONTROL_RANGE,
             discontinuity to GroundRangeRejection.DISCONTINUITY,
@@ -334,16 +334,11 @@ class GroundRangeLandingAidTest {
     fun `observation configuration and update reject every invalid boundary`() {
         listOf(Double.NaN, Double.NEGATIVE_INFINITY, 0.0, -0.1).forEach { distance ->
             assertThrows(IllegalArgumentException::class.java) {
-                AutopilotGroundRangeObservation(distance, 100, 0L)
-            }
-        }
-        listOf(-1, 101).forEach { quality ->
-            assertThrows(IllegalArgumentException::class.java) {
-                AutopilotGroundRangeObservation(1.0, quality, 0L)
+                AutopilotGroundRangeObservation(distance, true, 0L)
             }
         }
         assertThrows(IllegalArgumentException::class.java) {
-            AutopilotGroundRangeObservation(1.0, 100, -1L)
+            AutopilotGroundRangeObservation(1.0, true, -1L)
         }
         assertThrows(IllegalArgumentException::class.java) {
             AutopilotConfig(groundRangeRequiredConsecutiveSamples = 1)
@@ -391,8 +386,11 @@ class GroundRangeLandingAidTest {
         maximumTrajectoryLeadMeters = lead,
     )
 
-    private fun observation(distance: Double, timestamp: Long, quality: Int = 100) =
-        AutopilotGroundRangeObservation(distance, quality, timestamp)
+    private fun observation(
+        distance: Double,
+        timestamp: Long,
+        controlEligible: Boolean = true,
+    ) = AutopilotGroundRangeObservation(distance, controlEligible, timestamp)
 
     private val Int.ms: Long
         get() = this * 1_000_000L

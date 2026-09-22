@@ -671,10 +671,10 @@ internal class PointToPointAutopilot(
                 "The downward rangefinder sample is stale, from the future, or has excessive timing uncertainty",
             )
         }
-        if (observation.signalQualityPercent < config.groundRangeMinimumQualityPercent) {
+        if (!observation.shahbazControlEligible) {
             return issue(
                 AutopilotIssueCode.GROUND_RANGE_UNUSABLE,
-                "The downward rangefinder signal quality is below the configured minimum",
+                "The downward rangefinder sample is ineligible under the Shahbaz control policy",
             )
         }
         val bodyDownInNed = input.flightController.estimate.attitudeBodyToNed

@@ -651,20 +651,42 @@ data class RangefinderLifecycleStatus(
     }
 }
 
-/** One schema-valid and optically valid VL53L0X observation. */
+/**
+ * Board-defined binary eligibility for using a VL53L0X result in Shahbaz control logic.
+ *
+ * The wire codes deliberately remain `0` and `100` for protocol compatibility. They are not an
+ * optical-confidence percentage: `ELIGIBLE` means only that the board's current raw
+ * `RESULT_RANGE_STATUS` and distance policy accepted the result.
+ */
+enum class ShahbazControlEligibility(val wireCode: Int) {
+    INELIGIBLE(0),
+    ELIGIBLE(100),
+    ;
+
+    companion object {
+        fun fromWireCode(wireCode: Int): ShahbazControlEligibility? =
+            entries.firstOrNull { it.wireCode == wireCode }
+    }
+}
+
+/** One schema-valid VL53L0X observation accepted by the binary Shahbaz control policy. */
 data class Vl53l0xTelemetry(
     val role: RangefinderRole,
     val distanceMillimeters: Int,
-    val rawRangeStatus: Int,
-    val signalQualityPercent: Int,
+    /** Unmodified `RESULT_RANGE_STATUS` bits 6:3; not ST's normalized API `RangeStatus`. */
+    val rawResultRangeStatus: Int,
+    /** Binary Shahbaz policy result, not a signal-strength or confidence measurement. */
+    val shahbazControlEligibility: ShahbazControlEligibility,
     val minimumControlDistanceMillimeters: Int = 30,
     val maximumControlDistanceMillimeters: Int = 2_000,
     val fieldOfViewDegrees: Int = 25,
 ) {
     init {
         require(distanceMillimeters in minimumControlDistanceMillimeters..maximumControlDistanceMillimeters)
-        require(rawRangeStatus == 0 || rawRangeStatus == 11)
-        require(signalQualityPercent in 0..100)
+        require(rawResultRangeStatus == 0 || rawResultRangeStatus == 11)
+        require(shahbazControlEligibility == ShahbazControlEligibility.ELIGIBLE) {
+            "Available VL53L0X telemetry must be eligible under the Shahbaz control policy"
+        }
         require(minimumControlDistanceMillimeters > 0)
         require(maximumControlDistanceMillimeters >= minimumControlDistanceMillimeters)
         require(fieldOfViewDegrees in 1..180)

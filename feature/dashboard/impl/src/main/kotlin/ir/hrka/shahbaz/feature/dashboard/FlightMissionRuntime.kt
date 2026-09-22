@@ -51,6 +51,7 @@ import ir.hrka.shahbaz.hardwareconnection.HardwareConnection
 import ir.hrka.shahbaz.hardwareconnection.RangefinderLifecycle
 import ir.hrka.shahbaz.hardwareconnection.SensorSample
 import ir.hrka.shahbaz.hardwareconnection.SensorState
+import ir.hrka.shahbaz.hardwareconnection.ShahbazControlEligibility
 import java.io.Closeable
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -625,7 +626,8 @@ internal fun BoardTelemetrySnapshot.toAutopilotGroundRangeObservation():
     val timestampNanos = sample.observedTimestampNanos() ?: return null
     return AutopilotGroundRangeObservation(
         distanceMeters = sample.value.distanceMeters,
-        signalQualityPercent = sample.value.signalQualityPercent,
+        shahbazControlEligible =
+            sample.value.shahbazControlEligibility == ShahbazControlEligibility.ELIGIBLE,
         observedAtNanos = timestampNanos,
         timestampUncertaintyNanos = sample.timestampUncertaintyNanos,
     )

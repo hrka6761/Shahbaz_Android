@@ -10,12 +10,14 @@ import ir.hrka.shahbaz.hardwareconnection.SensorErrorCode
 import ir.hrka.shahbaz.hardwareconnection.SensorKey
 import ir.hrka.shahbaz.hardwareconnection.SensorState
 import ir.hrka.shahbaz.hardwareconnection.SensorUnavailableReason
+import ir.hrka.shahbaz.hardwareconnection.ShahbazControlEligibility
 import ir.hrka.shahbaz.hardwareconnection.Vl53l0xTelemetry
 import ir.hrka.shahbaz.hardwareconnection.internal.protocol.DeviceStatusPayload
 import ir.hrka.shahbaz.hardwareconnection.internal.protocol.RawWireSensorSample
 import kotlin.math.abs
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -625,7 +627,11 @@ class TelemetryStoreTest {
             val available = store.snapshot.rangefinder(role) as SensorState.Available
             assertEquals(role, available.sample.value.role)
             assertEquals(500 + role.instanceId, available.sample.value.distanceMillimeters)
-            assertEquals(100, available.sample.value.signalQualityPercent)
+            assertEquals(0, available.sample.value.rawResultRangeStatus)
+            assertEquals(
+                ShahbazControlEligibility.ELIGIBLE,
+                available.sample.value.shahbazControlEligibility,
+            )
             assertEquals(1L, available.sample.sequence)
         }
 
@@ -636,27 +642,68 @@ class TelemetryStoreTest {
     }
 
     @Test
-    fun everyRawRangeStatusHasAnExplicitSafeState() {
-        val expected = mapOf(
-            1 to SensorErrorCode.RANGE_SIGMA_FAILURE,
-            2 to SensorErrorCode.RANGE_SIGNAL_FAILURE,
-            3 to SensorErrorCode.RANGE_MINIMUM_FAILURE,
-            4 to SensorErrorCode.RANGE_PHASE_FAILURE,
-            5 to SensorErrorCode.RANGE_HARDWARE_FAILURE,
+    fun rangefinderControlEligibilityWireCodeIsBinaryAndMustMatchEvidence() {
+        fun withEligibility(sample: RawWireSensorSample, wireCode: UInt) = sample.copy(
+            fields = sample.fields.map { field ->
+                if (field.fieldId == 7) field.copy(rawBits = wireCode) else field
+            },
         )
+
+        listOf(1u, 50u, 99u, 101u, UInt.MAX_VALUE).forEachIndexed { index, wireCode ->
+            val store = TelemetryStore(1013.25)
+            val error = store.accept(
+                withEligibility(rangeSample(0, 1u, 500), wireCode),
+                10L + index,
+            )
+            assertEquals(SensorErrorCode.INVALID_PAYLOAD, error?.code)
+        }
+
+        val eligibleEvidenceMarkedIneligible = TelemetryStore(1013.25).accept(
+            withEligibility(rangeSample(0, 1u, 500), 0u),
+            20L,
+        )
+        assertEquals(SensorErrorCode.INVALID_PAYLOAD, eligibleEvidenceMarkedIneligible?.code)
+
+        val ineligibleEvidenceMarkedEligible = TelemetryStore(1013.25).accept(
+            withEligibility(rangeSample(0, 1u, 500, status = 2), 100u),
+            30L,
+        )
+        assertEquals(SensorErrorCode.INVALID_PAYLOAD, ineligibleEvidenceMarkedEligible?.code)
+    }
+
+    @Test
+    fun availableRangefinderModelCannotRepresentControlIneligibleEvidence() {
+        assertThrows(IllegalArgumentException::class.java) {
+            Vl53l0xTelemetry(
+                role = RangefinderRole.GROUND,
+                distanceMillimeters = 500,
+                rawResultRangeStatus = 0,
+                shahbazControlEligibility = ShahbazControlEligibility.INELIGIBLE,
+            )
+        }
+    }
+
+    @Test
+    fun everyRawResultRangeStatusHasAnExplicitSafeState() {
         for (status in 0..15) {
             val store = TelemetryStore(1013.25)
             val accepted = store.accept(rangeSample(0, 1u, 500, status), 10L)
             assertEquals("schema-valid optical status $status is accepted", null, accepted)
             if (status == 0 || status == 11) {
-                assertTrue("status $status is live", store.snapshot.groundRange is SensorState.Available)
+                val available = store.snapshot.groundRange as SensorState.Available
+                assertEquals(status, available.sample.value.rawResultRangeStatus)
+                assertEquals(
+                    ShahbazControlEligibility.ELIGIBLE,
+                    available.sample.value.shahbazControlEligibility,
+                )
             } else {
                 val failed = store.snapshot.groundRange as SensorState.Failed
                 assertEquals(
-                    "status $status has stable error mapping",
-                    expected[status] ?: SensorErrorCode.RANGE_STATUS_UNKNOWN,
+                    "raw status $status must not be interpreted as a normalized ST API code",
+                    SensorErrorCode.RANGE_STATUS_UNKNOWN,
                     failed.error.code,
                 )
+                assertTrue(failed.error.message.contains("rawResultRangeStatus=$status "))
             }
         }
     }
@@ -675,9 +722,10 @@ class TelemetryStoreTest {
         assertEquals(2_000, tooFar.lastSample?.value?.distanceMillimeters)
 
         store.accept(rangeSample(0, 4u, 0, status = 2), 40L)
-        val signal = store.snapshot.groundRange as SensorState.Failed
-        assertEquals(SensorErrorCode.RANGE_SIGNAL_FAILURE, signal.error.code)
-        assertEquals(2_000, signal.lastSample?.value?.distanceMillimeters)
+        val rejectedOpticalResult = store.snapshot.groundRange as SensorState.Failed
+        assertEquals(SensorErrorCode.RANGE_STATUS_UNKNOWN, rejectedOpticalResult.error.code)
+        assertTrue(rejectedOpticalResult.error.message.contains("rawResultRangeStatus=2 "))
+        assertEquals(2_000, rejectedOpticalResult.lastSample?.value?.distanceMillimeters)
     }
 
     @Test

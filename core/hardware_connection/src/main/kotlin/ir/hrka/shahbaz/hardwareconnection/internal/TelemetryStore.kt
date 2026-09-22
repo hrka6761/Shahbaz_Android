@@ -16,6 +16,7 @@ import ir.hrka.shahbaz.hardwareconnection.SensorSample
 import ir.hrka.shahbaz.hardwareconnection.SensorSampleQuality
 import ir.hrka.shahbaz.hardwareconnection.SensorState
 import ir.hrka.shahbaz.hardwareconnection.SensorUnavailableReason
+import ir.hrka.shahbaz.hardwareconnection.ShahbazControlEligibility
 import ir.hrka.shahbaz.hardwareconnection.Sht30Telemetry
 import ir.hrka.shahbaz.hardwareconnection.Vl53l0xTelemetry
 import ir.hrka.shahbaz.hardwareconnection.internal.protocol.DeviceStatusPayload
@@ -499,31 +500,34 @@ internal class TelemetryStore(
                 invalid("VL53L0X fields must be {5,6,7}")
             }
             val distance = fields.getValue(5)
-            val status = fields.getValue(6)
-            val quality = fields.getValue(7)
+            val rawResultRangeStatusField = fields.getValue(6)
+            val shahbazControlEligibilityField = fields.getValue(7)
             if (distance.type != RawSensorFieldType.UNSIGNED_32) {
                 invalid("VL53L0X distance type")
             }
-            if (status.type != RawSensorFieldType.UNSIGNED_32) {
-                invalid("VL53L0X range status type")
+            if (rawResultRangeStatusField.type != RawSensorFieldType.UNSIGNED_32) {
+                invalid("VL53L0X raw RESULT_RANGE_STATUS type")
             }
-            if (quality.type != RawSensorFieldType.UNSIGNED_32) {
-                invalid("VL53L0X signal quality type")
+            if (shahbazControlEligibilityField.type != RawSensorFieldType.UNSIGNED_32) {
+                invalid("VL53L0X Shahbaz control eligibility type")
             }
             if (distance.rawBits > UShort.MAX_VALUE.toUInt()) invalid("VL53L0X distance width")
-            if (status.rawBits > 15u) invalid("VL53L0X range status width")
-            if (quality.rawBits > 100u) range("VL53L0X signal quality")
+            if (rawResultRangeStatusField.rawBits > 15u) {
+                invalid("VL53L0X raw RESULT_RANGE_STATUS width")
+            }
 
             val distanceMm = distance.rawBits.toInt()
-            val rawStatus = status.rawBits.toInt()
-            val qualityPercent = quality.rawBits.toInt()
-            val statusValid = rawStatus == 0 || rawStatus == 11
+            val rawResultRangeStatus = rawResultRangeStatusField.rawBits.toInt()
+            val shahbazControlEligibility = ShahbazControlEligibility.fromWireCode(
+                shahbazControlEligibilityField.rawBits.toInt(),
+            ) ?: invalid("VL53L0X Shahbaz control eligibility must be 0 or 100")
+            val rawResultStatusEligible = rawResultRangeStatus == 0 || rawResultRangeStatus == 11
             val distanceValid = distanceMm in RANGE_MINIMUM_MM..RANGE_MAXIMUM_MM
             val expectedHealth =
-                (if (statusValid) 0u else RANGE_HEALTH_INVALID_STATUS) or
+                (if (rawResultStatusEligible) 0u else RANGE_HEALTH_INVALID_STATUS) or
                     (if (distanceValid) 0u else RANGE_HEALTH_DISTANCE_INVALID)
             val plausibilityMarked = (sample.validityFlags and VALIDITY_PLAUSIBILITY) != 0u
-            val eligible = statusValid && distanceValid
+            val eligible = rawResultStatusEligible && distanceValid
             if (sample.healthFlags != expectedHealth) {
                 invalid(
                     "VL53L0X health flags 0x${sample.healthFlags.toString(16)} " +
@@ -533,9 +537,16 @@ internal class TelemetryStore(
             if (plausibilityMarked != eligible) {
                 invalid("VL53L0X plausibility flag disagrees with optical validity")
             }
-            val expectedQuality = if (eligible) 100 else 0
-            if (qualityPercent != expectedQuality) {
-                invalid("VL53L0X quality must be $expectedQuality for the supplied evidence")
+            val expectedEligibility = if (eligible) {
+                ShahbazControlEligibility.ELIGIBLE
+            } else {
+                ShahbazControlEligibility.INELIGIBLE
+            }
+            if (shahbazControlEligibility != expectedEligibility) {
+                invalid(
+                    "VL53L0X Shahbaz control eligibility must be " +
+                        "${expectedEligibility.wireCode} for the supplied evidence",
+                )
             }
 
             lastRangeSequences[sample.instanceId] = sample.sequence
@@ -552,8 +563,8 @@ internal class TelemetryStore(
                         value = Vl53l0xTelemetry(
                             role = role,
                             distanceMillimeters = distanceMm,
-                            rawRangeStatus = rawStatus,
-                            signalQualityPercent = qualityPercent,
+                            rawResultRangeStatus = rawResultRangeStatus,
+                            shahbazControlEligibility = shahbazControlEligibility,
                         ),
                         sequence = sample.sequence.toLong(),
                         deviceTimestampMicros = sample.deviceTimestampUs,
@@ -566,10 +577,10 @@ internal class TelemetryStore(
                 snapshot = snapshot.withRangefinder(role, value)
             } else {
                 val previous = snapshot.rangefinder(role).latest()
-                val code = rangeErrorCode(rawStatus, distanceValid)
+                val code = rangeErrorCode(rawResultRangeStatus, distanceValid)
                 val error = SensorError(
                     code = code,
-                    message = rangeErrorMessage(role, rawStatus, distanceMm, code),
+                    message = rangeErrorMessage(role, rawResultRangeStatus, distanceMm, code),
                     occurredAtElapsedRealtimeMillis = now,
                 )
                 snapshot = snapshot.withRangefinder(role, SensorState.Failed(previous, error))
@@ -625,23 +636,24 @@ internal class TelemetryStore(
             now,
         )
 
-    private fun rangeErrorCode(rawStatus: Int, distanceValid: Boolean): SensorErrorCode = when {
-        !distanceValid && (rawStatus == 0 || rawStatus == 11) -> SensorErrorCode.OUT_OF_RANGE
-        rawStatus == 1 -> SensorErrorCode.RANGE_SIGMA_FAILURE
-        rawStatus == 2 -> SensorErrorCode.RANGE_SIGNAL_FAILURE
-        rawStatus == 3 -> SensorErrorCode.RANGE_MINIMUM_FAILURE
-        rawStatus == 4 -> SensorErrorCode.RANGE_PHASE_FAILURE
-        rawStatus == 5 -> SensorErrorCode.RANGE_HARDWARE_FAILURE
+    private fun rangeErrorCode(
+        rawResultRangeStatus: Int,
+        distanceValid: Boolean,
+    ): SensorErrorCode = when {
+        !distanceValid && (rawResultRangeStatus == 0 || rawResultRangeStatus == 11) ->
+            SensorErrorCode.OUT_OF_RANGE
+        // These are raw register codes, not ST's normalized API RangeStatus values.
+        // Preserve the raw evidence in the message without assigning normalized meanings.
         else -> SensorErrorCode.RANGE_STATUS_UNKNOWN
     }
 
     private fun rangeErrorMessage(
         role: RangefinderRole,
-        rawStatus: Int,
+        rawResultRangeStatus: Int,
         distanceMm: Int,
         code: SensorErrorCode,
     ): String = "VL53L0X ${role.name} rejected optical result: " +
-        "status=$rawStatus distance=${distanceMm}mm code=$code"
+        "rawResultRangeStatus=$rawResultRangeStatus distance=${distanceMm}mm code=$code"
 
     /**
      * Runs the acceptUnknown operation.
