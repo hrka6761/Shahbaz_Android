@@ -22,6 +22,7 @@ android {
 
     defaultConfig {
         minSdk = 31
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField(
             "boolean",
             "EXPERIMENTAL_PHYSICAL_ACTUATORS",
@@ -65,4 +66,11 @@ dependencies {
     implementation(libs.maplibre.android.opengl)
 
     testImplementation(libs.junit)
+    androidTestImplementation(libs.androidx.junit)
+    androidTestImplementation(libs.androidx.espresso.core)
+    androidTestImplementation(platform(libs.androidx.compose.bom))
+    androidTestImplementation(libs.androidx.compose.ui.test.junit4)
+    // Keep the Compose test host on the same Activity version as the application.
+    debugImplementation(libs.androidx.activity.compose)
+    debugImplementation(libs.androidx.compose.ui.test.manifest)
 }

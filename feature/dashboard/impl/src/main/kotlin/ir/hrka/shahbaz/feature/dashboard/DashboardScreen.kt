@@ -816,7 +816,7 @@ private fun OrientationReadoutCard(
 /**
  * Documents the InstrumentReadout type and the role it plays in this module.
  */
-private data class InstrumentReadout(
+internal data class InstrumentReadout(
     /**
      * Exposes the id value.
      */
@@ -982,7 +982,7 @@ private fun retainedInstrumentValue(
  * Runs the InstrumentRow operation.
  */
 @Composable
-private fun InstrumentRow(instruments: List<InstrumentReadout>) {
+internal fun InstrumentRow(instruments: List<InstrumentReadout>) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1038,6 +1038,9 @@ private fun InstrumentCard(readout: InstrumentReadout, modifier: Modifier = Modi
                 style = MaterialTheme.typography.labelMedium,
                 color = CockpitMuted,
                 textAlign = TextAlign.Center,
+                // Reserve the same label space across every row, including short titles.
+                // Text line slots scale with accessibility fonts instead of fixing dp height.
+                minLines = 2,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -1048,6 +1051,8 @@ private fun InstrumentCard(readout: InstrumentReadout, modifier: Modifier = Modi
                 color = statusColor(readout.status),
                 textAlign = TextAlign.Center,
                 lineHeight = 20.sp,
+                // Missing, live and retained values must not resize the instrument card.
+                minLines = 2,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )

@@ -18,7 +18,7 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasContentDescription
-import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.DpRect
@@ -131,15 +131,28 @@ class InstrumentCardSizingTest {
     }
 
     private fun assertUniformDimensions(bounds: List<DpRect>) {
-        assertTrue("Cards must occupy positive space", bounds.all { it.width.value > 0f && it.height.value > 0f })
+        assertTrue(
+            "Cards must occupy positive space",
+            bounds.all { it.right > it.left && it.bottom > it.top },
+        )
         bounds.drop(1).forEach { assertSameDimensions(bounds.first(), it) }
     }
 
     private fun assertSameDimensions(expected: DpRect, actual: DpRect) {
         // Equal-weight columns may differ by one physical pixel after integer allocation.
         val onePixelDp = 1f / composeRule.density.density + 0.001f
-        assertEquals("Card widths", expected.width.value, actual.width.value, onePixelDp)
-        assertEquals("Card heights", expected.height.value, actual.height.value, onePixelDp)
+        assertEquals(
+            "Card widths",
+            (expected.right - expected.left).value,
+            (actual.right - actual.left).value,
+            onePixelDp,
+        )
+        assertEquals(
+            "Card heights",
+            (expected.bottom - expected.top).value,
+            (actual.bottom - actual.top).value,
+            onePixelDp,
+        )
     }
 
     private data class LayoutCase(
