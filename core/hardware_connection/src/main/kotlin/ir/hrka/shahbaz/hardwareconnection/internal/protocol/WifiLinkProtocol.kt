@@ -255,7 +255,7 @@ internal object WifiLinkProtocol {
         require(valid) { "Packet authentication tag is invalid" }
         return WifiPacket(
             type, clientId, sessionId, sequence,
-            frame.copyOfRange(HEADER_SIZE, authenticatedLength),
+            frame.copyOfRange(HEADER_SIZE, dataLength),
         )
     }
 
