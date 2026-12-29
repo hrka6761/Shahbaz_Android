@@ -51,8 +51,15 @@ jobs:
             echo "Android SDK command-line tools were not found" >&2
             exit 1
           fi
+          set +e
           yes | "$SDKMANAGER" --licenses >/dev/null
-          "$SDKMANAGER" "platforms;android-37"
+          LICENSE_STATUS="${PIPESTATUS[1]}"
+          set -e
+          if [[ "$LICENSE_STATUS" -ne 0 ]]; then
+            echo "Android SDK license acceptance failed with exit code $LICENSE_STATUS" >&2
+            exit "$LICENSE_STATUS"
+          fi
+          "$SDKMANAGER" --install "platforms;android-37"
 
       - name: Run hardware connection unit tests
         run: ./gradlew --no-daemon :core:hardware_connection:testDebugUnitTest
