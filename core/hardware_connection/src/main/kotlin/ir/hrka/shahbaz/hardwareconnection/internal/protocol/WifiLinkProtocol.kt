@@ -79,9 +79,10 @@ internal data class WifiTelemetry(
 internal object WifiLinkProtocol {
     const val SHA256_SIZE = 32
     const val TAG_SIZE = 16
+    const val CRC_SIZE = 2
     const val MAX_PAYLOAD_SIZE = 256
     const val HEADER_SIZE = 18
-    const val MAX_PACKET_SIZE = HEADER_SIZE + MAX_PAYLOAD_SIZE + TAG_SIZE
+    const val MAX_PACKET_SIZE = HEADER_SIZE + MAX_PAYLOAD_SIZE + CRC_SIZE + TAG_SIZE
     const val PBKDF2_ITERATIONS = 100_000
     const val TELEMETRY_SIZE = 45
     const val HANDSHAKE_CHALLENGE_SIZE = 46
@@ -195,13 +196,19 @@ internal object WifiLinkProtocol {
     ): ByteArray {
         require(sessionKey.size == SHA256_SIZE)
         require(clientId != 0u && sessionId != 0u && payload.size <= MAX_PAYLOAD_SIZE)
-        val authenticatedLength = HEADER_SIZE + payload.size
+        val dataLength = HEADER_SIZE + payload.size
+        val authenticatedLength = dataLength + CRC_SIZE
         val output = ByteBuffer.allocate(authenticatedLength + TAG_SIZE)
             .order(ByteOrder.BIG_ENDIAN)
             .put(magic).put(1).put(type.wireValue.toByte())
             .putInt(clientId.toInt()).putInt(sessionId.toInt())
             .putInt(sequence.toInt()).putShort(payload.size.toShort()).put(payload)
             .array()
+        val crc = crc16CcittFalse(output, dataLength)
+        output[dataLength] = (crc ushr 8).toByte()
+        output[dataLength + 1] = crc.toByte()
+        // CRC detects transmission errors; HMAC remains the keyed authenticity
+        // and replay-security mechanism and covers the CRC field as well.
         val tag = hmacSha256(sessionKey, output.copyOfRange(0, authenticatedLength))
         tag.copyInto(output, authenticatedLength, 0, TAG_SIZE)
         tag.fill(0)
@@ -216,7 +223,7 @@ internal object WifiLinkProtocol {
         previousSequence: UInt? = null,
     ): WifiPacket {
         require(sessionKey.size == SHA256_SIZE)
-        require(frame.size in (HEADER_SIZE + TAG_SIZE)..MAX_PACKET_SIZE)
+        require(frame.size in (HEADER_SIZE + CRC_SIZE + TAG_SIZE)..MAX_PACKET_SIZE)
         val input = ByteBuffer.wrap(frame).order(ByteOrder.BIG_ENDIAN)
         require(input.get() == magic[0] && input.get() == magic[1]) { "Invalid packet magic" }
         require(input.get().toInt() == 1) { "Unsupported Wi-Fi protocol version" }
@@ -226,8 +233,14 @@ internal object WifiLinkProtocol {
         val sequence = input.int.toUInt()
         val payloadLength = input.short.toUShort().toInt()
         require(payloadLength <= MAX_PAYLOAD_SIZE)
-        val authenticatedLength = HEADER_SIZE + payloadLength
+        val dataLength = HEADER_SIZE + payloadLength
+        val authenticatedLength = dataLength + CRC_SIZE
         require(frame.size == authenticatedLength + TAG_SIZE) { "Packet length does not match header" }
+        val receivedCrc = ((frame[dataLength].toInt() and 0xFF) shl 8) or
+            (frame[dataLength + 1].toInt() and 0xFF)
+        require(receivedCrc == crc16CcittFalse(frame, dataLength)) {
+            "Packet CRC-16/CCITT-FALSE mismatch"
+        }
         require(clientId == expectedClientId && sessionId == expectedSessionId) {
             "Packet belongs to another client or session"
         }
@@ -244,6 +257,23 @@ internal object WifiLinkProtocol {
             type, clientId, sessionId, sequence,
             frame.copyOfRange(HEADER_SIZE, authenticatedLength),
         )
+    }
+
+    /** CRC-16/CCITT-FALSE: poly 0x1021, init 0xFFFF, refin/refout=false, xorout=0. */
+    fun crc16CcittFalse(data: ByteArray, length: Int = data.size): Int {
+        require(length in 0..data.size)
+        var crc = 0xFFFF
+        for (index in 0 until length) {
+            crc = crc xor ((data[index].toInt() and 0xFF) shl 8)
+            repeat(8) {
+                crc = if ((crc and 0x8000) != 0) {
+                    ((crc shl 1) xor 0x1021) and 0xFFFF
+                } else {
+                    (crc shl 1) and 0xFFFF
+                }
+            }
+        }
+        return crc
     }
 
     fun isSequenceNewer(candidate: UInt, previous: UInt): Boolean {

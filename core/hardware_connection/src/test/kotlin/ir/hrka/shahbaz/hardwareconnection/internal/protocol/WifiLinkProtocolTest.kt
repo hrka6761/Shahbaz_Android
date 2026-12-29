@@ -35,7 +35,7 @@ class WifiLinkProtocolTest {
     )
     private val expectedStartControlPacket = hex(
         "53 48 01 05 00 00 00 2a 21 22 23 24 00 00 00 01 " +
-            "00 00 4c f8 6b ce 96 61 1e 7d c6 e9 fd f2 9a ff 92 b2",
+            "00 00 9a 4e 5d 16 bf 9b 24 4c 77 0d 54 3e 7e 23 f7 78 4a 78",
     )
 
     private fun challenge() = WifiAuthChallenge(
@@ -109,6 +109,7 @@ class WifiLinkProtocolTest {
 
     @Test
     fun packetBytesAuthenticationAndReplayRulesMatchFirmware() {
+        assertEquals(0x29B1, WifiLinkProtocol.crc16CcittFalse("123456789".encodeToByteArray()))
         val pairingKey = WifiLinkProtocol.derivePairingKey(passphrase, deviceId)
         val response = WifiLinkProtocol.buildClientResponse(
             pairingKey, challenge(), clientId, clientNonce,
@@ -139,9 +140,22 @@ class WifiLinkProtocolTest {
         assertThrows(IllegalArgumentException::class.java) {
             WifiLinkProtocol.decodePacket(sessionKey, 43u, sessionId, start)
         }
+        val badCrc = start.copyOf().also {
+            it[18] = (it[18].toInt() xor 1).toByte()
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            WifiLinkProtocol.decodePacket(sessionKey, clientId, sessionId, badCrc)
+        }
+
         val tampered = start.copyOf().also { it[it.lastIndex] = (it.last().toInt() xor 1).toByte() }
         assertThrows(IllegalArgumentException::class.java) {
             WifiLinkProtocol.decodePacket(sessionKey, clientId, sessionId, tampered)
+        }
+        val foreignClient = WifiLinkProtocol.encodePacket(
+            sessionKey, 43u, sessionId, 2u, WifiPacketType.HEARTBEAT,
+        )
+        assertThrows(IllegalArgumentException::class.java) {
+            WifiLinkProtocol.decodePacket(sessionKey, clientId, sessionId, foreignClient)
         }
         assertThrows(IllegalArgumentException::class.java) {
             WifiLinkProtocol.decodePacket(sessionKey, clientId, sessionId, start.copyOf(20))
