@@ -1,0 +1,47 @@
+name: Wi-Fi Link Protocol
+
+on:
+  pull_request:
+    paths:
+      - "core/hardware_connection/**"
+      - "gradle/**"
+      - "gradlew"
+      - "settings.gradle.kts"
+      - ".github/workflows/wifi-link-protocol.yml"
+  push:
+    branches:
+      - master
+    paths:
+      - "core/hardware_connection/**"
+      - "gradle/**"
+      - "gradlew"
+      - "settings.gradle.kts"
+      - ".github/workflows/wifi-link-protocol.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wifi-link-protocol-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hardware-connection-unit-tests:
+    name: Hardware connection unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Run hardware connection unit tests
+        run: ./gradlew --no-daemon :core:hardware_connection:testDebugUnitTest
