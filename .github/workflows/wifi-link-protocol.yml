@@ -59,7 +59,13 @@ jobs:
             echo "Android SDK license acceptance failed with exit code $LICENSE_STATUS" >&2
             exit "$LICENSE_STATUS"
           fi
-          "$SDKMANAGER" --install "platforms;android-37"
+          "$SDKMANAGER" --install "platforms;android-37.0"
+          # AGP resolves compileSdk=37 as android-37 while SDK Manager publishes
+          # the platform under android-37.0. Provide the expected directory alias.
+          if [[ ! -e "$ANDROID_HOME/platforms/android-37" &&
+                -d "$ANDROID_HOME/platforms/android-37.0" ]]; then
+            ln -s android-37.0 "$ANDROID_HOME/platforms/android-37"
+          fi
 
       - name: Run hardware connection unit tests
         run: ./gradlew --no-daemon :core:hardware_connection:testDebugUnitTest
